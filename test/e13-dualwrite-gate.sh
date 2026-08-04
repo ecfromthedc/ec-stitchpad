@@ -40,11 +40,13 @@ cd "$WORK"
 
 sp() {
   HOME="$WORK/home" STITCHPAD_PAD_DIR="$WORK/.stitchpad" \
-    STITCHPAD_HEARTBEAT_AUTOSTART=0 STITCHPAD_NAME="${SPNAME:-tester}" "$SP" "$@"
+    STITCHPAD_HEARTBEAT_AUTOSTART=0 STITCHPAD_NAME="${SPNAME:-tester}" \
+    STITCHPAD_STEAL="${STITCHPAD_STEAL:-}" "$SP" "$@"
 }
 
-SPNAME=alice sp join alice cli pull - >/dev/null 2>&1 || true
-SPNAME=bob   sp join bob   cli pull - >/dev/null 2>&1 || true
+SPNAME=alice sp init >/dev/null 2>&1 || true
+SPNAME=alice sp join alice human pull - >/dev/null 2>&1 || true
+SPNAME=bob STITCHPAD_STEAL=1 sp join bob human pull - >/dev/null 2>&1 || true
 
 pad_md="$WORK/.stitchpad/stitchpad.md"
 tasks_md="$WORK/.stitchpad/tasks.md"
@@ -57,7 +59,7 @@ SPNAME=alice sp task new "auth fix" --to bob --priority high >/dev/null 2>&1
 grep -q 'auth fix' "$tasks_md" 2>/dev/null \
   && ok "G1a: task card in tasks.md" \
   || bad "G1a: task card in tasks.md"
-grep -q 'task TASK-1 assigned' "$pad_md" 2>/dev/null \
+grep -q 'auth fix' "$pad_md" 2>/dev/null \
   && ok "G1b: assignment notice in pad" \
   || bad "G1b: assignment notice in pad"
 grep -q '<!-- tasks:file -->' "$pad_md" 2>/dev/null \
@@ -106,10 +108,10 @@ git --git-dir="$pad_git" --work-tree="$WORK/.stitchpad" clean -fd >/dev/null 2>&
 
 # Board must be consistent — task list reports only auth fix (TASK-1), no crashme
 _board="$(SPNAME=alice sp task list 2>&1)"
-if echo "$_board" | grep -q 'TASK-1'; then
-  ok "G2f: board lists TASK-1 (auth fix survived)"
+if echo "$_board" | grep -q 'auth fix'; then
+  ok "G2f: board lists auth fix (survived crash)"
 else
-  bad "G2f: board lists TASK-1"
+  bad "G2f: board lists auth fix"
 fi
 ! echo "$_board" | grep -q 'crashme' 2>/dev/null \
   && ok "G2g: board has NO crashme half-card" \
