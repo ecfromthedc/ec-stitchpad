@@ -43,8 +43,11 @@ DELIVERY_STATES = {
     # lost — it waits for the seat's own Stop hook — but nothing will retry it,
     # so it is an ATTENTION state, not an error.
     "deferred_permanent",
+    # 2026-10-02: every retry path ends in the dead-letter file. The pending
+    # line was moved to delivery.<name>.dead-letter and nothing retries it.
+    "dead_lettered",
 }
-DELIVERY_ATTENTION_STATES = {"cancel_pending", "deferred_dnd", "deferred_permanent"}
+DELIVERY_ATTENTION_STATES = {"cancel_pending", "deferred_dnd", "deferred_permanent", "dead_lettered"}
 DELIVERY_ERROR_STATES = {"error", "errored", "cancelled", "acceptance_unknown"}
 DELIVERY_TIMESTAMP_KEYS = {"accepted_at", "started_at", "completed_at", "error_at"}
 KEEPER_STATES = {"accepted", "in_flight", "completed", "acceptance_unknown"}

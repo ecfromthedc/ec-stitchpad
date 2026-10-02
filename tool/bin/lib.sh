@@ -1951,7 +1951,10 @@ sp_tasks() {
       [ -n "$_tid" ] && sp_task_detect_duplicate "$_tid" || true
     done <<< "$_sp_tasks_output"
   fi
-  printf '%s\n' "$_sp_tasks_output"
+  # A reader that stops early (head, awk ... exit) is not an error worth a log
+  # line. With SIGPIPE ignored bash would otherwise print "printf: write error:
+  # Broken pipe" on every such call.
+  printf '%s\n' "$_sp_tasks_output" 2>/dev/null || true
 }
 
 # ── P20+P21: Task Oversight Board + ETA Projection ──────────────────────
@@ -3490,9 +3493,14 @@ sp_stop_delivery_worker() {
     [ "$tries" -lt 200 ] && [ "$age" -lt 5 ] || { pid=""; break; }
     sleep 0.01
   done
-  live_start="$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+  [ -n "$pid" ] || pid="$(cat "$lock/pid" 2>/dev/null || true)"
+  case "$pid" in *[!0-9]*) pid="" ;; esac
   command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$live_start" = "$owner_start" ] \
+  # The lock's random token in the live argv is the identity proof (a reused
+  # PID cannot carry it). Requiring the recorded `ps lstart` text as well made
+  # stop skip the kill whenever that text was formatted under another LANG/TZ
+  # — and then delete the lock anyway, leaving a live, lockless worker behind.
+  if [ -n "$pid" ] && [ -n "$token" ] && kill -0 "$pid" 2>/dev/null \
      && [[ "$command" == *"--delivery-worker $name $token"* ]]; then
     kill "$pid" 2>/dev/null || true
     # The worker's TERM trap may spend up to five seconds completing one bounded

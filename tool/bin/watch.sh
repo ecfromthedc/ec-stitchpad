@@ -340,6 +340,8 @@ _busy_sleep() {   # $1=seconds $2=name $3=generation
     [ "${cur:-}" = "$gen" ] || return 0
     [ -f "$(delivery_successor_file "$name")" ] && return 0
     [ -f "$(delivery_worker_lock "$name")/stop-requested" ] && return 0
+    [ -z "${DELIVERY_WORKER_TOKEN:-}" ] \
+      || delivery_worker_owns_lock "$name" "$DELIVERY_WORKER_TOKEN" || return 0
   done
   return 0
 }
@@ -360,6 +362,80 @@ _busy_giveup_stage() {   # $1=name $2=ordinal $3=sender $4=attempts $5=window-se
   # re-armed. Never name the seat with a leading space here.
   printf '%s\n## %s · %s\n\n_@%s could not be woken after %s attempts over ~%ss — that runtime has no external injection channel, so this message now waits for that seat to reach a turn boundary and collect it itself. Retrying stopped; the message is NOT lost._\n\n' \
     "" "@$label" "$ts" "$name" "$attempts" "$window" > "$marker"
+}
+
+# ── DEAD LETTER: the one way a delivery stops being retried ─────────────────
+# Found live 2026-10-02: eight workers for four dead GLM seats had been running
+# for up to five days. Their Ocean turns were accepted on 09-27; afterwards the
+# daemon could no longer report on them ("unknown"), and the in-flight poll
+# answered unknown with "sleep 2s, ask again" — no count, no clock, no end. The
+# busy ladder above never applied because the seat was never "busy". Every
+# retry LADDER now ends here — busy, hard adapter failure, and an Ocean turn
+# whose status is unknown or stuck: the pending line is appended to
+# delivery.<name>.dead-letter (with the reason and turn), pending and the
+# generation's turn/ack/submit files are removed, and the worker moves on to a
+# queued successor or exits. seen.<name> is NOT advanced, so the seat's own
+# Stop hook can still collect the message, and the re-enqueue guard in
+# delivery_enqueue_locked keeps the same message from being re-armed. (Paths
+# that already stop the worker and wait for an operator — acceptance_unknown,
+# a terminal errored/cancelled turn — are unchanged, and DND still defers.)
+delivery_dead_letter_file() { echo "$PAD_STATE/delivery.$1.dead-letter"; }
+delivery_dead_letter() {
+  local name="$1" generation="$2" ordinal="$3" message_id="$4" task_id="$5"
+  local accepted_at="$6" started_at="${7:-}" reason="$8" turn_id="${9:-}"
+  local state="${10:-dead_lettered}" turn_status="${11:-}" pending line file tmp
+  pending="$(delivery_pending_file "$name")"
+  delivery_pending_matches "$name" "$generation" "$ordinal" "$message_id" || return 1
+  line="$(cat "$pending" 2>/dev/null || true)"
+  file="$(delivery_dead_letter_file "$name")"
+  printf '%s|%s|%s|%s\n' "$(delivery_now)" "$reason" "${turn_id:--}" "$line" >> "$file"
+  tmp="$(mktemp "$PAD_STATE/.delivery-dead-letter.XXXXXX")" \
+    && { tail -n 64 "$file" > "$tmp" && mv "$tmp" "$file" || rm -f "$tmp"; }
+  rm -f "$pending" "$(delivery_turn_file "$name" "$generation")" \
+    "$(delivery_ack_file "$name" "$generation")" "$(delivery_submit_file "$name" "$generation")"
+  _busy_retry_clear "$name"; _status_retry_clear "$name"
+  delivery_write_state "$name" "$state" "$generation" "$ordinal" "$message_id" "$task_id" \
+    "$accepted_at" "$started_at" "" "$(delivery_now)" "$reason" "$turn_id" "$turn_status"
+  sp_telemetry_record delivery seat="$name" outcome=failed detail="dead_letter:$reason" 2>/dev/null || true
+  echo "[stitchpad] @$name ordinal $ordinal gave up ($reason) — moved to $(basename "$file")"
+  DELIVERY_ACTIVE_TURN=""
+  [ -f "$(delivery_successor_file "$name")" ] \
+    && mv "$(delivery_successor_file "$name")" "$pending"
+  return 0
+}
+
+# The Ocean in-flight poll's own ladder. Keyed by generation+ordinal like the
+# busy counter, so newer work always starts fresh and one file per seat is all
+# that ever exists. Fields: generation|ordinal|unknown_streak|streak_start|first_seen
+_status_retry_file() { echo "$PAD_STATE/delivery.$1.statusretry"; }
+_status_retry_clear() { rm -f "$(_status_retry_file "$1")" 2>/dev/null || true; }
+_status_retry_load() {   # $1=name $2=generation $3=ordinal → sets _SR_STREAK _SR_SINCE _SR_FIRST _SR_FRESH
+  local f g o n since first now
+  now="$(date +%s)"; n=0; since=""; first=""; _SR_FRESH=1
+  f="$(_status_retry_file "$1")"
+  if [ -f "$f" ]; then
+    IFS='|' read -r g o n since first < "$f" 2>/dev/null || true
+    if [ "${g:-}" != "$2" ] || [ "${o:-}" != "$3" ]; then n=0; since=""; first=""; else _SR_FRESH=0; fi
+  fi
+  _busy_is_int "${n:-}" || n=0
+  _busy_is_int "${since:-}" || since="$now"
+  _busy_is_int "${first:-}" || first="$now"
+  _SR_STREAK="$n"; _SR_SINCE="$since"; _SR_FIRST="$first"
+}
+_status_retry_save() {   # $1=name $2=generation $3=ordinal (from _SR_*)
+  printf '%s|%s|%s|%s|%s\n' "$2" "$3" "$_SR_STREAK" "$_SR_SINCE" "$_SR_FIRST" \
+    > "$(_status_retry_file "$1")" 2>/dev/null || true
+}
+
+# A worker exists to serve exactly one lock. If that lock is gone or now carries
+# another token, a newer starter has replaced us — stop at once so there is
+# never more than one worker per seat, whatever happened to the watcher that
+# started us.
+delivery_worker_owns_lock() {
+  local lock="$PAD_STATE/delivery.$1.worker.lock.d" held=""
+  # Builtin read, no fork: this runs on every loop pass and every backoff second.
+  { IFS= read -r held < "$lock/token"; } 2>/dev/null || true
+  [ -n "$held" ] && [ "$held" = "$2" ] && [ ! -f "$lock/stop-requested" ]
 }
 
 delivery_cancel_ocean_turn() {
@@ -588,7 +664,14 @@ delivery_task_valid() {
   local name="$1" task_id="$2" line status assignee
   DELIVERY_TASK_STATUS="-"; DELIVERY_TASK_REASON=""
   [ "$task_id" != "-" ] || return 0
-  line="$(sp_tasks | awk -F'|' -v id="$task_id" '$1==id {print $3 "|" $5; exit}')"
+  # Read the whole task list BEFORE searching it. `sp_tasks | awk '...; exit'`
+  # closed the pipe on the first match while sp_tasks was still printing; with
+  # SIGPIPE ignored (as it was in the long-lived workers found 2026-10-02) every
+  # call wrote "lib.sh: printf: write error: Broken pipe" to the seat log, once
+  # per poll, for days.
+  local tasks
+  tasks="$(sp_tasks)"
+  line="$(awk -F'|' -v id="$task_id" '$1==id {print $3 "|" $5; exit}' <<< "$tasks")"
   [ -n "$line" ] || return 0
   IFS='|' read -r status assignee <<< "$line"
   DELIVERY_TASK_STATUS="${status:--}"
@@ -679,6 +762,13 @@ delivery_worker_cleanup() {
 
 delivery_worker_signal() {
   local code="$1" ack_turn=""
+  # A second signal while the bounded cancel below is running means "now":
+  # release our lock and go, never a nested cancel.
+  trap 'delivery_worker_cleanup "$DELIVERY_WORKER_NAME" "$DELIVERY_WORKER_TOKEN"; exit '"$code" TERM INT
+  # Stop must be prompt even when the seat's daemon is gone. Keep the courtesy
+  # cancel, but on a short leash.
+  SP_DELIVERY_CANCEL_DEADLINE_SECONDS="${SP_DELIVERY_SIGNAL_CANCEL_DEADLINE_SECONDS:-3}"
+  SP_DELIVERY_CANCEL_LOCK_ATTEMPTS=100
   if [ -n "${DELIVERY_ADAPTER_PID:-}" ]; then
     pkill -TERM -P "$DELIVERY_ADAPTER_PID" 2>/dev/null || true
     kill "$DELIVERY_ADAPTER_PID" 2>/dev/null || true
@@ -707,7 +797,15 @@ delivery_worker() {
   # Both are env-tunable for tests and for an operator who wants a longer leash.
   local busy_max_attempts="${SP_DELIVERY_BUSY_MAX_ATTEMPTS:-15}"
   local busy_retry_cap="${SP_DELIVERY_BUSY_RETRY_CAP:-60}"
-  local _busy_n _busy_wait _busy_elapsed=0
+  # The same ladder bounds an Ocean turn whose status the daemon cannot report
+  # (unreachable, restarted, seat gone). Give up only when BOTH the attempt
+  # count and the wall clock are spent: the count alone collapses to under a
+  # second at the harness's fractional retry interval.
+  local status_unknown_max_seconds="${SP_DELIVERY_STATUS_UNKNOWN_MAX_SECONDS:-660}"
+  # A turn the daemon keeps calling queued/running is still bounded. ocean.sh
+  # submits with --timeout-seconds 600, so two hours is far past any real turn.
+  local inflight_max_seconds="${SP_DELIVERY_INFLIGHT_MAX_SECONDS:-7200}"
+  local _busy_n _busy_wait _busy_elapsed=0 _sr_now
   local turn_id turn_status meta current_ordinal current_sender current_id current_task ack_file tmp_turn
   local attempt_at reconcile acked_turn owner_tmp process_start
   lock="$(delivery_worker_lock "$name")"
@@ -729,13 +827,21 @@ delivery_worker() {
   trap 'delivery_worker_signal 130' INT
   trap 'delivery_worker_signal 143' TERM
   while :; do
+    if ! delivery_worker_owns_lock "$name" "$token"; then
+      echo "[stitchpad] @$name delivery worker $$ no longer owns its lock — exiting"
+      exit 0
+    fi
     pending="$(delivery_pending_file "$name")"; [ -f "$pending" ] || break
     IFS='|' read -r generation ordinal message_id task_id accepted_at adapter wake target < "$pending"
     # ds F5 / k3 F14: a worker respawns on every pad write, so the bound has to
     # hold ACROSS workers too. Without this check the storm would simply resume
-    # one adapter call — and one notification — per pad event, forever.
+    # one adapter call — and one notification — per pad event, forever. Work
+    # that already spent its attempts is dead-lettered, not left pending for
+    # the next worker to trip over.
     if [ "$(_busy_retry_read "$name" "$generation" "$ordinal")" -ge "$busy_max_attempts" ]; then
-      break
+      delivery_dead_letter "$name" "$generation" "$ordinal" "$message_id" "$task_id" \
+        "$accepted_at" "" attempts_exhausted || break
+      continue
     fi
     turn_id="$(cat "$(delivery_turn_file "$name" "$generation")" 2>/dev/null || true)"
     DELIVERY_ACTIVE_ADAPTER="$adapter"; DELIVERY_ACTIVE_TURN="$turn_id"
@@ -902,12 +1008,26 @@ delivery_worker() {
         fi
       fi
       turn_status="$(delivery_ocean_turn_status "$target" "$turn_id" "$name")"
+      _status_retry_load "$name" "$generation" "$ordinal"
+      _sr_now="$(date +%s)"
       case "$turn_status" in
         completed)
           delivery_finalize_completed "$name" "$generation" "$ordinal" "$message_id" "$task_id" \
             "$accepted_at" "$started" "$turn_id" || true
+          _status_retry_clear "$name"
           ;;
         queued|running|waiting_for_permission|cancelling)
+          if [ $(( _sr_now - _SR_FIRST )) -ge "$inflight_max_seconds" ]; then
+            # The turn was accepted, so the seat has the message; we only stop
+            # watching it. Nothing is cancelled.
+            delivery_dead_letter "$name" "$generation" "$ordinal" "$message_id" "$task_id" \
+              "$accepted_at" "$started" inflight_timeout "$turn_id" dead_lettered "$turn_status" || break
+            continue
+          fi
+          # Persist only on a change: this branch runs every poll interval.
+          if [ "$_SR_FRESH" = 1 ] || [ "$_SR_STREAK" -ne 0 ]; then
+            _SR_STREAK=0; _SR_SINCE="$_sr_now"; _status_retry_save "$name" "$generation" "$ordinal"
+          fi
           delivery_write_state "$name" in_flight "$generation" "$ordinal" "$message_id" "$task_id" \
             "$accepted_at" "$started" "" "" "" "$turn_id" "$turn_status"
           sleep "${SP_DELIVERY_POLL_SECONDS:-0.2}"
@@ -918,9 +1038,22 @@ delivery_worker() {
           break
           ;;
         *)
+          # unknown / missing: the daemon cannot say what happened to this
+          # turn. This branch used to sleep 2s and ask again forever.
+          [ "$_SR_STREAK" -gt 0 ] || _SR_SINCE="$_sr_now"
+          _SR_STREAK=$(( _SR_STREAK + 1 ))
+          _status_retry_save "$name" "$generation" "$ordinal"
+          if { [ "$_SR_STREAK" -ge "$busy_max_attempts" ] \
+               && [ $(( _sr_now - _SR_SINCE )) -ge "$status_unknown_max_seconds" ]; } \
+             || [ $(( _sr_now - _SR_FIRST )) -ge "$inflight_max_seconds" ]; then
+            delivery_dead_letter "$name" "$generation" "$ordinal" "$message_id" "$task_id" \
+              "$accepted_at" "$started" status_unknown_exhausted "$turn_id" dead_lettered "$turn_status" || break
+            continue
+          fi
           delivery_write_state "$name" in_flight "$generation" "$ordinal" "$message_id" "$task_id" \
             "$accepted_at" "$started" "" "$(delivery_now)" status_unknown "$turn_id" unknown
-          sleep "$retry_seconds"
+          _busy_sleep "$(_busy_backoff_seconds "$_SR_STREAK" "$retry_seconds" "$busy_retry_cap")" \
+            "$name" "$generation"
           ;;
       esac
       continue
@@ -1035,13 +1168,13 @@ delivery_worker() {
       # ds F5 / k3 F14: bound this. See _busy_retry_* above.
       _busy_n="$(_busy_retry_bump "$name" "$generation" "$ordinal")"
       if [ "$_busy_n" -ge "$busy_max_attempts" ]; then
-        delivery_write_state "$name" deferred_permanent "$generation" "$ordinal" "$message_id" "$task_id" \
-          "$accepted_at" "$started" "" "$(delivery_now)" busy_retry_exhausted
+        delivery_dead_letter "$name" "$generation" "$ordinal" "$message_id" "$task_id" \
+          "$accepted_at" "$started" busy_retry_exhausted "" deferred_permanent || true
         _busy_giveup_stage "$name" "$ordinal" "${current_sender:-}" "$_busy_n" "$_busy_elapsed"
         ( sp_lock 2>/dev/null && _busy_ack_post_pending \
             && sp_commit "busy-giveup @$name" >/dev/null 2>&1; sp_unlock 2>/dev/null ) || true
         echo "[stitchpad] @$name still busy after $_busy_n attempts (~${_busy_elapsed}s) — retries stopped for ordinal $ordinal; its own Stop hook owns delivery from here"
-        break
+        continue
       fi
       _busy_wait="$(_busy_backoff_seconds "$_busy_n" "$retry_seconds" "$busy_retry_cap")"
       _busy_is_int "$_busy_wait" && _busy_elapsed=$(( _busy_elapsed + _busy_wait )) || true
@@ -1064,6 +1197,14 @@ delivery_worker() {
     # A watcher restart (or explicit enqueue of the same current directive)
     # supervises it again without losing or duplicating the assignment.
     if delivery_pending_matches "$name" "$generation" "$ordinal" "$message_id"; then
+      # Each failed attempt counts toward the same ladder, across workers: a
+      # seat whose adapter is missing or whose runtime is gone used to be
+      # re-fired on every pad write for as long as the pad was busy.
+      if [ "$(_busy_retry_bump "$name" "$generation" "$ordinal")" -ge "$busy_max_attempts" ]; then
+        delivery_dead_letter "$name" "$generation" "$ordinal" "$message_id" "$task_id" \
+          "$accepted_at" "$started" "adapter_exit_${rc}_exhausted" || true
+        continue
+      fi
       delivery_write_state "$name" error "$generation" "$ordinal" "$message_id" "$task_id" \
         "$accepted_at" "$started" "" "$(delivery_now)" "adapter_exit_$rc"
       break
@@ -1074,6 +1215,16 @@ delivery_worker() {
   done
 }
 
+delivery_exec_default_signals() {
+  if command -v python3 >/dev/null 2>&1; then
+    exec python3 -c 'import os, signal, sys
+for s in (signal.SIGTERM, signal.SIGPIPE):
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+  fi
+  exec "$@"
+}
+
 delivery_start_worker() {
   local name="$1" lock pid token age now born command process_start owner_tmp owner owner_start owner_token owner_pad owner_name _grace_tries=0
   lock="$(delivery_worker_lock "$name")"
@@ -1081,15 +1232,18 @@ delivery_start_worker() {
     token="$(cat "$lock/token" 2>/dev/null || true)"
     owner="$(cat "$lock/owner" 2>/dev/null || true)"
     IFS='|' read -r pid owner_start owner_token owner_pad owner_name <<< "$owner"
-    process_start="$(delivery_process_start "$pid")"
-    if [ -z "$owner_name" ] && [ "$owner_start" = "$token" ] \
-       && [ "$owner_token" = "$PAD_DIR" ] && [ "$owner_pad" = "$name" ]; then
-      # Rolling-upgrade compatibility with pid|token|pad|name owners.
-      owner_start="$process_start"; owner_token="$token"; owner_pad="$PAD_DIR"; owner_name="$name"
-    fi
+    [ -n "$pid" ] || pid="$(cat "$lock/pid" 2>/dev/null || true)"
+    case "$pid" in *[!0-9]*) pid="" ;; esac
+    # ADOPT a live owner. The proof is the lock's random token in the live
+    # process's own argv — no other process carries it, so a reused PID cannot
+    # pass. This used to also demand an exact match on the recorded start time
+    # (locale/TZ-formatted `ps lstart`) and pad path spelling; a new watcher
+    # generation that read either differently (a symlinked pad path, another
+    # LANG/TZ) concluded the owner was dead, deleted the lock of a worker that
+    # was still running, and spawned a second one. Found live 2026-10-02: two
+    # workers per seat, one per watcher generation, both orphaned under launchd.
     command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-    if [ -n "$pid" ] && [ "$owner_start" = "$process_start" ] && [ "$owner_token" = "$token" ] \
-       && [ "$owner_pad" = "$PAD_DIR" ] && [ "$owner_name" = "$name" ] && kill -0 "$pid" 2>/dev/null \
+    if [ -n "$pid" ] && [ -n "$token" ] && kill -0 "$pid" 2>/dev/null \
        && [[ "$command" == *"--delivery-worker $name $token"* ]]; then return 0; fi
     born="$(cat "$lock/born" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || date +%s)"
     now="$(date +%s)"; age=$((now-born))
@@ -1129,8 +1283,15 @@ delivery_start_worker() {
     done
   fi
   [ ! -f "$lock/stop-requested" ] || { delivery_worker_cleanup "$name" "$token"; return 0; }
+  # Start the worker with default TERM and PIPE handling. Bash cannot trap a
+  # signal it inherited as IGNORED: the workers found 2026-10-02 had inherited
+  # an ignored SIGPIPE (their logs were full of "write error: Broken pipe") and
+  # would not die on SIGTERM either — the operator needed kill -9. Resetting
+  # before exec makes the TERM trap (lock cleanup) actually run. INT and HUP
+  # keep their inherited handling on purpose: a Ctrl-C to a foreground watcher
+  # must not start cancelling in-flight Ocean turns.
   STITCHPAD_PAD_DIR="$PAD_DIR" SP_DELIVERY_RETRY_SECONDS="${SP_DELIVERY_RETRY_SECONDS:-2}" \
-    bash "$BIN_DIR/watch.sh" --delivery-worker "$name" "$token" </dev/null \
+    delivery_exec_default_signals bash "$BIN_DIR/watch.sh" --delivery-worker "$name" "$token" </dev/null \
       >> "$PAD_STATE/delivery.$name.log" 2>&1 &
   pid=$!; process_start="$(delivery_process_start "$pid")"
   owner_tmp="$(mktemp "$PAD_STATE/.delivery-worker-owner.XXXXXX")"
@@ -1227,8 +1388,12 @@ delivery_enqueue_locked() {
     [ "$keeper_ordinal" = 0 ] && return 0
     [ "$keeper_ordinal" = "$ordinal" ] && [ "$keeper_message" = "$message_id" ] && return 0
   fi
+  # A message that was dropped or given up on stays given up on. Without the
+  # dead-letter states here, the next pad write would mint a fresh generation
+  # for the very message the ladder just retired and start the storm again.
   if [ ! -f "$pending" ] && [ -f "$(delivery_state_file "$name")" ] \
-     && [ "$(sed -n 's/^state=//p' "$(delivery_state_file "$name")")" = tombstoned ] \
+     && case "$(sed -n 's/^state=//p' "$(delivery_state_file "$name")")" in
+          tombstoned|dead_lettered|deferred_permanent) true ;; *) false ;; esac \
      && [ "$(sed -n 's/^message_id=//p' "$(delivery_state_file "$name")")" = "$message_id" ]; then
     return 0
   fi

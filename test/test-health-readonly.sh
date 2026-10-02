@@ -463,6 +463,9 @@ states = {
     # what caught the state being added to health.py without a decision about
     # how health should classify it.
     "deferred_permanent",
+    # 2026-10-02: the dead-letter terminal state. Attention, not error, and
+    # not recoverable — the pending line was moved out of pending.
+    "dead_lettered",
 }
 assert module["DELIVERY_STATES"] == states
 # NOT recoverable: nothing will retry a deferred_permanent delivery — that is
@@ -471,7 +474,7 @@ assert module["DELIVERY_STATES"] == states
 recoverable = {"accepted", "busy", "error", "cancel_pending", "deferred_dnd"}
 # ATTENTION, not error: the mention is not lost, but a human should know that
 # automatic delivery has stopped for it.
-attention = {"cancel_pending", "deferred_dnd", "deferred_permanent"}
+attention = {"cancel_pending", "deferred_dnd", "deferred_permanent", "dead_lettered"}
 errors = {"error", "errored", "cancelled", "acceptance_unknown"}
 with tempfile.TemporaryDirectory() as root:
     state = Path(root)

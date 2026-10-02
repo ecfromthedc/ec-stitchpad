@@ -15,6 +15,7 @@
 #
 #   G1  the retry is bounded — a permanently-busy adapter stops being called
 #   G2  it lands in a NAMED terminal state, not a stuck `busy`
+#   G2b the pending line moves to the dead-letter file (seen untouched)
 #   G3  the give-up is ANNOUNCED on the pad, exactly once
 #   G4  the announcement says the message is not lost
 #   G5  a NEW mention resets the bound and is delivered immediately — the seat
@@ -129,6 +130,16 @@ if [ "${_ann:-0}" -eq 1 ]; then
 else
   bad "G3 pad carries $_ann give-up notices (want exactly 1) — silence, or spam"
 fi
+# 2026-10-02: a give-up that left pending in place kept every later worker
+# tripping over the same retired work. It must END: pending moves to the
+# dead-letter file, and seen is NOT advanced (the Stop hook still owns it).
+if [ ! -f "$(delivery_pending_file stuck)" ] \
+   && grep -qF '|busy_retry_exhausted|' "$(delivery_dead_letter_file stuck)" 2>/dev/null \
+   && [ ! -f "$PAD_STATE/seen.stuck" ]; then
+  ok "G2b the retired delivery moved to the dead-letter file; seen was not advanced"
+else
+  bad "G2b give-up left pending=$([ -f "$(delivery_pending_file stuck)" ] && echo yes || echo no) dead-letter=$(cat "$(delivery_dead_letter_file stuck)" 2>/dev/null) seen=$(cat "$PAD_STATE/seen.stuck" 2>/dev/null)"
+fi
 if grep -q 'is NOT lost' "$PAD_MD" 2>/dev/null && grep -q 'turn boundary' "$PAD_MD" 2>/dev/null; then
   ok "G4 the notice says where the message went and that it is not lost"
 else
@@ -141,12 +152,15 @@ echo "    (bounded run took $(( _t1 - _t0 ))s)"
 # retry, which gave up again, which posted again — an unbounded loop that also
 # GREW THE PAD. Measured: ordinal 1 → 3 in two rounds. The notice must announce
 # the end of delivery without re-triggering it.
-_gen_before="$(cut -d'|' -f1 "$(delivery_pending_file stuck)" 2>/dev/null)"
-_ord_before="$(cut -d'|' -f2 "$(delivery_pending_file stuck)" 2>/dev/null)"
+# The give-up moves pending to the dead-letter file, so read the generation
+# from the state file and from the generation counter, which any re-arm bumps.
+_gen_before="$(cat "$(delivery_generation_file stuck)" 2>/dev/null)"
+_ord_before="$(state_value stuck ordinal)"
 delivery_enqueue stuck busy push t
-_gen_after="$(cut -d'|' -f1 "$(delivery_pending_file stuck)" 2>/dev/null)"
-_ord_after="$(cut -d'|' -f2 "$(delivery_pending_file stuck)" 2>/dev/null)"
-if [ "$_gen_before" = "$_gen_after" ] && [ "$_ord_before" = "$_ord_after" ]; then
+_gen_after="$(cat "$(delivery_generation_file stuck)" 2>/dev/null)"
+_ord_after="$(state_value stuck ordinal)"
+if [ -n "$_gen_before" ] && [ "$_gen_before" = "$_gen_after" ] && [ "$_ord_before" = "$_ord_after" ] \
+   && [ ! -f "$(delivery_pending_file stuck)" ]; then
   ok "G3b the give-up notice is not itself a mention — no new generation ($_gen_after|$_ord_after)"
 else
   bad "G3b the notice re-mentioned the seat: generation ${_gen_before}->${_gen_after}, ordinal ${_ord_before}->${_ord_after} — the give-up re-arms the retry it announces"
@@ -253,7 +267,9 @@ p=sys.argv[1]; s=open(p,encoding='utf-8').read()
 old='      if [ "$_busy_n" -ge "$busy_max_attempts" ]; then'
 new='      if false; then'
 old2='''    if [ "$(_busy_retry_read "$name" "$generation" "$ordinal")" -ge "$busy_max_attempts" ]; then
-      break
+      delivery_dead_letter "$name" "$generation" "$ordinal" "$message_id" "$task_id" \\
+        "$accepted_at" "" attempts_exhausted || break
+      continue
     fi'''
 if s.count(old)!=1 or s.count(old2)!=1:
     sys.stderr.write("MUTANT DID NOT APPLY\n"); sys.exit(9)

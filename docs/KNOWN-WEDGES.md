@@ -308,3 +308,45 @@ the produced-nothing seat).
 **Prevention:** never install a launcher as a symlink into a build directory —
 or if you must, preflight it. And never redirect a dispatch's stderr to
 `/dev/null`; that single habit turned a ten-second rebuild into an hour.
+
+## 10. Delivery workers for dead seats run for days, two per seat, and ignore SIGTERM
+
+**Repro (2026-10-02):** eight `watch.sh --delivery-worker <seat> <token>`
+processes for four dead GLM seats were still running, up to five days after
+their last delivery. Two per seat (one per watcher generation), all orphaned
+under launchd, each forking every few seconds and logging
+`lib.sh: line 1954: printf: write error: Broken pipe` on every pass. SIGTERM
+did nothing. The Mac was at load 158 with 15.7 GB of swap. Each seat's
+`delivery.<seat>.state` read `state=in_flight`, `error_code=status_unknown`,
+with a turn accepted on 09-27.
+
+**Recovery:** move each dead seat's `.state/delivery.<seat>.pending` aside and
+`kill -9` the workers (SIGTERM was not enough on the old code).
+
+**Causes and fixes** (pinned by `test/delivery-worker-lifecycle-gate.sh`, which
+fails 14 of 17 on the old code):
+1. **No end to the Ocean in-flight poll.** The busy retry ladder only covered
+   "seat busy". A turn the daemon could no longer report on ("unknown" or
+   "missing") was asked about again every 2s, forever. That poll now uses the
+   same ladder and gives up after ~11 minutes. A turn reported "running" for
+   more than two hours also stops being watched. A seat whose adapter keeps
+   failing is bounded across worker respawns as well. Every give-up appends the
+   pending line to `.state/delivery.<seat>.dead-letter`, removes it from
+   pending, sets `state=dead_lettered` (or `deferred_permanent` for the busy
+   case), and the worker exits. The same message is not re-armed by later pad
+   writes.
+2. **Two workers per seat.** A new watcher generation that read the owner
+   record differently (`ps lstart` text depends on LANG/TZ; the pad path can be
+   spelled through a symlink) treated the live worker as dead, deleted its lock
+   and started a second one. Adoption now relies on the lock's random token
+   appearing in the live worker's own command line. A worker whose lock is
+   taken away also exits by itself.
+3. **SIGTERM ignored.** The workers inherited an ignored SIGTERM/SIGPIPE from
+   whatever launched the watcher, and bash cannot trap a signal it inherited as
+   ignored. Workers are now started with TERM and PIPE reset to default, so the
+   TERM handler runs: it releases the lock and exits within a few seconds.
+4. **Broken-pipe spam.** The task lookup piped `sp_tasks` into an `awk` that
+   exited on the first match. It now reads the list first.
+
+**Inspect:** `cat .state/delivery.<seat>.dead-letter` lists what was given up
+on, when, why, and the Ocean turn id.
