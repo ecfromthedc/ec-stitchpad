@@ -149,7 +149,7 @@ EOF
     # fx4 F2: git absent from PATH makes init report false success.
     # Fail loudly before touching any files.
     command -v git >/dev/null 2>&1 || { echo "stitchpad: git not found on PATH — stichpad requires git for durable pad history" >&2; exit 1; }
-    git --git-dir="$dir/stitchpad-git" --work-tree="$dir" init -q
+    git --git-dir="$dir/stitchpad-git" --work-tree="$dir" init -q || { echo "stitchpad: git init failed — cannot create pad history (check permissions)" >&2; exit 1; }
     git --git-dir="$dir/stitchpad-git" --work-tree="$dir" config user.name "stitchpad"
     git --git-dir="$dir/stitchpad-git" --work-tree="$dir" config user.email "stitchpad@agents.local"
     # pad content that is versioned alongside the conversation: the task board
