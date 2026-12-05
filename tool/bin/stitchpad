@@ -197,7 +197,11 @@ EOF
     } > "$tmp"
     sp_write_inplace "$tmp" "$PAD_MD"
     rm -f "$body"
-    sp_commit "repair: restore missing roster header"
+    sp_commit_or_fail "repair: restore missing roster header" || {
+      sp_unlock
+      echo "stitchpad: restore-roster commit failed — roster may not be durable" >&2
+      exit 1
+    }
     sp_unlock
     echo "✓ roster restored from $backup"
     ;;
@@ -417,7 +421,11 @@ EOF
       }
       { print }
     ' "$PAD_MD" > "$tmp" && sp_write_inplace "$tmp" "$PAD_MD"
-    sp_commit "roster: ~ $who wake=$wake target=$target"
+    sp_commit_or_fail "roster: ~ $who wake=$wake target=$target" || {
+      sp_unlock
+      echo "stitchpad: set-wake commit failed — roster may not be durable" >&2
+      exit 1
+    }
     sp_unlock
     rm -f "$PAD_STATE/delivery.$who.pending" "$PAD_STATE/delivery.$who.successor" \
       "$PAD_STATE"/delivery."$who".turn.* "$PAD_STATE"/delivery."$who".ack.* \
@@ -508,7 +516,11 @@ EOF
       [ "$_lp" = "$PAD_DIR" ] && [ "$_ln" = "$old" ] && printf '%s|%s|%s' "$PAD_DIR" "$new" "$_lt" > "$_f"
     done
     sp_system "@$old is now @$new"
-    sp_commit "roster: ~ $old renamed to $new"
+    sp_commit_or_fail "roster: ~ $old renamed to $new" || {
+      sp_unlock
+      echo "stitchpad: rename commit failed — roster may not be durable" >&2
+      exit 1
+    }
     sp_unlock
     if [ "$_hb_live" -eq 1 ]; then
       STITCHPAD_NAME="$new" STITCHPAD_HEARTBEAT_PARENT_PID=0 \
@@ -3720,7 +3732,11 @@ PY
         if [ -n "$assignee" ] && sp_user_exists "$assignee"; then
           printf '\n## @%s · %s\n\n**task %s assigned:** %s\n' "$assignee" "$(date -u '+%H:%M')" "$id" "$title" >> "$PAD_MD"
         fi
-        sp_commit "task $id: $title" "$(basename "$PAD_TASKS")" "$(basename "$PAD_MD")"
+        sp_commit_or_fail "task $id: $title" "$(basename "$PAD_TASKS")" "$(basename "$PAD_MD")" || {
+          sp_unlock
+          echo "stitchpad: task $id commit failed — card may not be durable" >&2
+          exit 1
+        }
         sp_unlock
         echo "$id created"
         ;;
@@ -3761,9 +3777,18 @@ PY
         sp_write_inplace "$tmp" "$tfile"; rc=$?
         [ "$rc" -eq 1 ] && { sp_unlock; exit 1; }
         # rc=2 → status already was $new_status: no write, no commit, no churn
-        if [ "$rc" -eq 0 ]; then sp_commit "task $id → $new_status" "$(basename "$tfile")"; fi
-        sp_unlock
-        echo "$id → $new_status"
+        if [ "$rc" -eq 0 ]; then
+          sp_commit_or_fail "task $id → $new_status" "$(basename "$tfile")" || {
+            sp_unlock
+            echo "stitchpad: task move commit failed — card may not be durable" >&2
+            exit 1
+          }
+          sp_unlock
+          echo "$id → $new_status"
+        else
+          sp_unlock
+          echo "$id unchanged (already $new_status)"
+        fi
         ;;
 
       edit)
@@ -3793,9 +3818,18 @@ PY
         ' "$tfile" > "$tmp"
         sp_write_inplace "$tmp" "$tfile"; rc=$?
         [ "$rc" -eq 1 ] && { sp_unlock; exit 1; }
-        if [ "$rc" -eq 0 ]; then sp_commit "task $id metadata updated" "$(basename "$tfile")"; fi
-        sp_unlock
-        echo "$id updated"
+        if [ "$rc" -eq 0 ]; then
+          if ! sp_commit_or_fail "task $id metadata updated" "$(basename "$tfile")"; then
+            sp_unlock
+            echo "stitchpad: task edit commit failed — card may not be durable" >&2
+            exit 1
+          fi
+          sp_unlock
+          echo "$id updated"
+        else
+          sp_unlock
+          echo "$id unchanged (no fields to update)"
+        fi
         ;;
 
       migrate)
@@ -3822,8 +3856,12 @@ PY
         printf '\n' >> "$PAD_TASKS"; cat "$moved" >> "$PAD_TASKS"; rm -f "$moved"
         sp_write_inplace "$kept" "$PAD_MD"
         sp_ensure_tasks_pointer
-        sp_commit "tasks: migrated $n_inline inline block(s) → $(basename "$PAD_TASKS")" \
-          "$(basename "$PAD_TASKS")" "$(basename "$PAD_MD")"
+        if ! sp_commit_or_fail "tasks: migrated $n_inline inline block(s) → $(basename "$PAD_TASKS")" \
+          "$(basename "$PAD_TASKS")" "$(basename "$PAD_MD")"; then
+          sp_unlock
+          echo "stitchpad: migrate commit failed — tasks may not be durable" >&2
+          exit 1
+        fi
         sp_unlock
         echo "✓ migrated $n_inline task block(s) → $PAD_TASKS"
         ;;

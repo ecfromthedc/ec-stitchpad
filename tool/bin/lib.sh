@@ -1217,6 +1217,19 @@ sp_verify_commit_landed() {
   return 1
 }
 
+# sp_commit_or_fail <msg> [path...]  — sp_commit that refuses false success.
+# Wraps sp_commit + sp_verify_commit_landed so callers that don't need
+# rollback (task ops, roster edits, heal) get a single truth-telling gate.
+# Returns 0 only when the commit landed or was verifiably a no-op (nothing
+# to commit).  Returns 1 when the commit was attempted but did not land.
+sp_commit_or_fail() {
+  local msg="$1"; shift 2>/dev/null || true
+  local pre_count
+  pre_count="$(sp_commit_count)"
+  sp_commit "$msg" "$@" || return 1
+  sp_verify_commit_landed "$pre_count"
+}
+
 # Append a small italic system/presence line to the pad (join/leave, etc.).
 # Not a message — no @sender — so it never trips mention detection or the gate.
 sp_system() {
