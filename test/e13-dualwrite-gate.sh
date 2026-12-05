@@ -20,7 +20,8 @@ set -uo pipefail
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SP="$HERE/../tool/bin/stitchpad"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-e13.XXXXXX")"
+_tmpdir="${TMPDIR:-/tmp}"; _tmpdir="${_tmpdir%/}"
+WORK="$(mktemp -d "${_tmpdir}/sp-e13.XXXXXX")"
 crash_pid=""
 cleanup() {
   [ -n "$crash_pid" ] && kill -KILL "$crash_pid" 2>/dev/null || true
@@ -40,9 +41,16 @@ cd "$WORK"
 
 sp() {
   HOME="$WORK/home" STITCHPAD_PAD_DIR="$WORK/.stitchpad" \
-    STITCHPAD_HEARTBEAT_AUTOSTART=0 STITCHPAD_NAME="${SPNAME:-tester}" "$SP" "$@"
+    STITCHPAD_HEARTBEAT_AUTOSTART=0 STITCHPAD_STEAL=1 \
+    STITCHPAD_NAME="${SPNAME:-tester}" "$SP" "$@"
 }
 
+SPNAME=alice sp init --name e13 >/dev/null 2>&1 || { echo "FIXTURE-BUG: init failed" >&2; exit 1; }
+# Remove the example TASK-1 block from the pad so the first task we create is TASK-1
+_clean="$(mktemp "$WORK/pad-clean.XXXXXX")"
+awk '/^```task TASK-1$/{skip=1} /^```$/ && skip{skip=0; next} !skip' "$WORK/.stitchpad/stitchpad.md" > "$_clean" && mv "$_clean" "$WORK/.stitchpad/stitchpad.md"
+git --git-dir="$WORK/.stitchpad/stitchpad-git" --work-tree="$WORK/.stitchpad" add stitchpad.md 2>/dev/null || true
+git --git-dir="$WORK/.stitchpad/stitchpad-git" --work-tree="$WORK/.stitchpad" -c user.name=i -c user.email=i@l commit -qm "remove example task" 2>/dev/null || true
 SPNAME=alice sp join alice cli pull - >/dev/null 2>&1 || true
 SPNAME=bob   sp join bob   cli pull - >/dev/null 2>&1 || true
 
