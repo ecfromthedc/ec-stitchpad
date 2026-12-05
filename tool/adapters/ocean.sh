@@ -36,6 +36,75 @@ sp_bin="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/bin/stitchpad"
 # (.state/resolved-model.<name>) with a refuse/surface policy.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)/lib.sh"
 state_dir="$(dirname "$pad")/.state"
+daemon_url="${OCEAN_DAEMON_URL:-http://127.0.0.1:4780}"
+
+# P4: model-id validation — refuse a wake with an invalid or unready model.
+# The daemon silently accepts unknown model ids and returns ready=false,
+# costing cycles (kimi-k3 vs k3 cost 10 turns).  Query the daemon's model
+# list and validate before dispatch.
+ocean_validate_model() {
+  local requested="$1" models_json
+  models_json="$(curl -sf --max-time 3 "$daemon_url/v1/agent/models" 2>/dev/null || true)"
+  if [ -z "$models_json" ]; then return 0; fi  # daemon unreachable; let wake proceed
+  if [ -z "$requested" ]; then
+    # Check daemon default model readiness
+    local def_status
+    def_status="$(printf '%s' "$models_json" | python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+for m in data if isinstance(data,list) else data.get("models",[]):
+    if isinstance(m,dict) and m.get("default"):
+        r=m.get("ready",True)
+        print(m.get("id","")+"|"+str(r).lower())
+        sys.exit(0)
+' 2>/dev/null)"
+    if [ -n "$def_status" ]; then
+      local did="${def_status%%|*}"; local dry="${def_status##*|}"
+      if [ "$dry" = "false" ]; then
+        echo "[ocean.sh] daemon default model '$did' not ready — refusing wake" >&2
+        return 1
+      fi
+    fi
+    return 0
+  fi
+  # Validate requested model
+  local result
+  result="$(printf '%s' "$models_json" | python3 - "$requested" '
+import json,sys,difflib
+data=json.load(sys.stdin); requested=sys.argv[1]
+model_list=[]
+for m in data if isinstance(data,list) else data.get("models",[]):
+    mid=m.get("id","") if isinstance(m,dict) else str(m)
+    model_list.append(mid)
+    if mid==requested:
+        ready=m.get("ready",True) if isinstance(m,dict) else True
+        print("OK" if ready else "NOTREADY")
+        sys.exit(0)
+matches=difflib.get_close_matches(requested, model_list, n=3, cutoff=0.4)
+print("INVALID|" + (",".join(matches) if matches else "none"))
+' 2>/dev/null)"
+  case "$result" in
+    OK) return 0 ;;
+    NOTREADY)
+      echo "[ocean.sh] model '$requested' is installed but not ready (ready=false) — refusing wake" >&2
+      return 1 ;;
+    INVALID\|*)
+      local sug="${result#INVALID|}"
+      if [ "$sug" != "none" ] && [ -n "$sug" ]; then
+        echo "[ocean.sh] model '$requested' not in daemon model list. Nearest: $sug" >&2
+      else
+        echo "[ocean.sh] model '$requested' not in daemon model list." >&2
+      fi
+      return 1 ;;
+    *) return 0 ;;  # query failed; let it pass
+  esac
+}
+
+seat_model="$(sp_model_pin_requested "$state_dir" "$name")"
+if ! ocean_validate_model "$seat_model"; then
+  echo "[ocean.sh] wake refused for @$name — invalid or unready model '$seat_model'" >&2
+  exit 1
+fi
 # PREFLIGHT: never let a wake silently inherit the daemon global default.
 # policy=refuse turns an unpinned seat or an active requested/resolved
 # mismatch into a refused wake (loud, never silent).
@@ -60,7 +129,6 @@ EOF
 # stale pending input (the parked-message bug smaths hit). Defer instead — the
 # watcher keeps the gate and retries, and the Stop hook covers turn-end
 # delivery for a session that is already running.
-daemon_url="${OCEAN_DAEMON_URL:-http://127.0.0.1:4780}"
 active="$(curl -sf --max-time 3 "$daemon_url/v1/agent/sessions/$session_id" 2>/dev/null \
   | python3 -c 'import json,sys
 try:
@@ -73,7 +141,6 @@ if [ "$active" = "busy" ]; then
   exit 3
 fi
 
-seat_model="$(sp_model_pin_requested "$state_dir" "$name")"
 wake_args=(wake --session-id "$session_id" --cwd "$pad_dir" --client-type stitchpad \
   --timeout-seconds 600 --prompt "$prompt")
 [ -n "$seat_model" ] && wake_args+=(--model "$seat_model")
@@ -99,6 +166,16 @@ except Exception: print("")' 2>/dev/null)"
   sp_model_pin_check "$state_dir" "$name" || true
 }
 
+# P3 artifact contract: a dispatched lane declares what it will produce.
+# A turn ending without this artifact (checked by lanes board) is FAILED,
+# never silent.
+declare_artifact_for_seat() {
+  local seat="$1" artifact_dir="$pad_dir/evidence"
+  mkdir -p "$artifact_dir" 2>/dev/null || true
+  STITCHPAD_PAD_DIR="$pad_dir/.stitchpad" "$sp_bin" artifact-declare "$seat" \
+    "$artifact_dir/$seat.md" >/dev/null 2>&1 || true
+}
+
 if [ -n "${SP_DELIVERY_ACK_FILE:-}" ]; then
   "$bin" "${wake_args[@]}" > "$SP_DELIVERY_ACK_FILE" || exit $?
   turn_id="$(python3 -c 'import json,sys
@@ -106,10 +183,14 @@ try: print(json.load(open(sys.argv[1])).get("turn_id", ""))
 except Exception: print("")' "$SP_DELIVERY_ACK_FILE" 2>/dev/null)"
   [ -n "$turn_id" ] || { echo '[ocean.sh] accepted wake omitted turn_id' >&2; exit 1; }
   record_resolved_from_daemon
+  declare_artifact_for_seat "$name"
   cat "$SP_DELIVERY_ACK_FILE"
 else
   "$bin" "${wake_args[@]}"
   wake_rc=$?
-  [ "$wake_rc" -eq 0 ] && record_resolved_from_daemon
+  [ "$wake_rc" -eq 0 ] && {
+    record_resolved_from_daemon
+    declare_artifact_for_seat "$name"
+  }
   exit "$wake_rc"
 fi

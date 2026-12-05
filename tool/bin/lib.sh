@@ -104,8 +104,20 @@ sp_find_pad() {
   if [ -n "${PAD_DIR:-}" ]; then echo "$PAD_DIR"; return; fi
   local d="${1:-$PWD}"
   while [ "$d" != "/" ]; do
-    [ -d "$d/.pasture" ] && { echo "$d/.pasture"; return; }     # migrated pad wins
-    [ -d "$d/.stitchpad" ] && { echo "$d/.stitchpad"; return; } # legacy accepted
+    # P24: a .pasture or .stitchpad that contains bin/stitchpad is the
+    # installed tool directory, not a pad.  Skip it and keep walking up.
+    if [ -d "$d/.pasture" ] && [ ! -f "$d/.pasture/bin/stitchpad" ]; then
+      echo "$d/.pasture"; return
+    fi
+    if [ -d "$d/.stitchpad" ] && [ ! -f "$d/.stitchpad/bin/stitchpad" ]; then
+      # Also skip if .stitchpad is a symlink to a tool dir
+      if [ -L "$d/.stitchpad" ]; then
+        local _target
+        _target="$(cd -P "$d/.stitchpad" 2>/dev/null && pwd || true)"
+        [ -n "$_target" ] && [ -f "$_target/bin/stitchpad" ] && d="$(dirname "$d")" && continue
+      fi
+      echo "$d/.stitchpad"; return
+    fi
     d="$(dirname "$d")"
   done
   return 1

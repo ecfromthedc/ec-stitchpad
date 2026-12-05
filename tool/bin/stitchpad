@@ -4534,6 +4534,28 @@ sys.exit(1)
     fi
     ;;
 
+  artifact-declare)
+    # P3: declare expected artifacts for a seat at dispatch time.
+    # A turn ending without these is FAILED on the lanes board.
+    #   stitchpad artifact-declare <name> <path> [path...]
+    sp_init_paths || exit 1
+    name="${1:?usage: stitchpad artifact-declare <name> <path>...}"; shift
+    sp_artifact_declare "$name" "$@"
+    ;;
+  artifact-verify)
+    # P3: verify artifacts for a seat exist.
+    #   stitchpad artifact-verify <name>
+    sp_init_paths_readonly || exit 1
+    if sp_artifact_verify "${1:?}"; then echo "✓ @$1 artifacts present"; else
+      echo "✗ @$1 artifacts MISSING" >&2; exit 1; fi
+    ;;
+  artifact-clear)
+    # P3: clear artifact expectations (turn complete, verified).
+    #   stitchpad artifact-clear <name>
+    sp_init_paths || exit 1
+    sp_artifact_clear "${1:?}"; echo "✓ @$1 artifact cleared"
+    ;;
+
   lanes)
     # P3: artifact-contract board — every seat's real output, never silent.
     #   stitchpad lanes [--json]
