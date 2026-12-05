@@ -2054,14 +2054,15 @@ sp_term_byname_check() { # $1=name
   return 0
 }
 
-_sp_term_claim_honored() { # $1=claim-line → 0 if the claim must still be honored
-  local pad name ts pid pstart now
+_sp_term_claim_honored() { # $1=claim-line [$2=allow_steal] → 0 if the claim must still be honored
+  # STITCHPAD_STEAL=1 only bypasses the timestamp guard — a demonstrably
+  # LIVE owner (kill -0 + start-time match) ALWAYS blocks the steal.
+  # Legacy 3-field claims (no pid) are evictable only in steal mode.
+  local pad name ts pid pstart now allow_steal
+  allow_steal="${2:-0}"
   IFS='|' read -r pad name ts pid pstart <<<"$1"
   now="$(date +%s)"
-  [ $((now - ${ts:-0})) -lt 300 ] && return 0
-  # Stale timestamp: honor the claim anyway when the recorded owner process is
-  # demonstrably alive (kill -0 + start-time match against pid reuse). A claim
-  # with no owner identity (legacy 3-field) falls back to timestamp-only.
+  if [ "$allow_steal" != "1" ] && [ $((now - ${ts:-0})) -lt 300 ]; then return 0; fi
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   kill -0 "$pid" 2>/dev/null || return 1
   if [ -n "$pstart" ]; then
@@ -2127,7 +2128,7 @@ sp_term_lock_claim() { # $1=target/surface $2=name [$3=owner_pid] — refuses on
   if [ -n "$cur" ]; then
     IFS='|' read -r pad name ts <<<"$cur"
     if { [ "$pad" != "$PAD_DIR" ] || [ "$name" != "$who" ]; } \
-       && _sp_term_claim_honored "$cur" && [ "${STITCHPAD_STEAL:-0}" != "1" ]; then
+       && _sp_term_claim_honored "$cur" "${STITCHPAD_STEAL:-0}"; then
       _sp_term_mutex_release "$surface"
       echo "stitchpad: REFUSED — terminal $surface is live as @$name in $pad. One terminal = one pad. 'stitchpad leave $name' there first, or STITCHPAD_STEAL=1 to take it over." >&2
       return 1
