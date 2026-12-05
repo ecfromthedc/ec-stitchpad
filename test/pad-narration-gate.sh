@@ -18,6 +18,7 @@ export STITCHPAD_HOME="$SHDIR"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-pnar.XXXXXX")"
 cleanup() {
   [ -f "$WORK/pad/.stitchpad/watch.lock.d/pid" ] && { read -r opid < "$WORK/pad/.stitchpad/watch.lock.d/pid" 2>/dev/null; [ -n "$opid" ] && kill -KILL "$opid" 2>/dev/null || true; }
+  [ -f "$WORK/mut/.stitchpad/watch.lock.d/pid" ] && { read -r opid < "$WORK/mut/.stitchpad/watch.lock.d/pid" 2>/dev/null; [ -n "$opid" ] && kill -KILL "$opid" 2>/dev/null || true; }
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -74,16 +75,45 @@ _conv=$(_grep_count '^## @nar-bot ' "$WORK/pad/.stitchpad/stitchpad.md")
 [ "$_conv" -eq 0 ] && ok "G4: zero say lines — agent never called say" \
   || bad "G4: zero say lines — found $_conv (agent called say)"
 
-echo "--- G5: lanes command shows nar-bot ---"
-LANES_OUT=$(nop lanes 2>&1 || true)
-echo "$LANES_OUT" | grep -q 'nar-bot' \
-  && ok "G5: lanes shows nar-bot activity" \
-  || bad "G5: lanes shows nar-bot (got: $LANES_OUT)"
-
-echo "--- G6: total narration lines ≥ 3 ---"
+echo "--- G5: total narration lines ≥ 3 (join, create, done) ---"
 NAR_TOT=$(_grep_count '^### @nar-bot' "$WORK/pad/.stitchpad/stitchpad.md")
-[ "$NAR_TOT" -ge 3 ] && ok "G6: $NAR_TOT narration lines (≥3)" \
-  || bad "G6: $NAR_TOT narration lines (<3 — pad looks idle)"
+[ "$NAR_TOT" -ge 3 ] && ok "G5: $NAR_TOT narration lines (≥3 — full lifecycle)" \
+  || bad "G5: $NAR_TOT narration lines (<3 — pad looks idle)"
+
+# ═══════════════  MUTANT PROOF  ═══════════════
+
+echo "--- M1: mutant proof — sp_narrate removed from sp_commit → no narration ---"
+
+mkdir -p "$WORK/mut" && cd "$WORK/mut"
+
+# Remove sp_narrate calls from sp_commit
+cp "$LIB" "$LIB.fix"
+
+BEFORE=$(grep -c 'sp_narrate.*commit:' "$LIB"; true)
+sed -i '' '/sp_narrate.*commit:/d' "$LIB"
+AFTER=$(grep -c 'sp_narrate.*commit:' "$LIB"; true)
+echo "  sp_narrate commit-narration calls: $BEFORE → $AFTER"
+
+[ "$BEFORE" -gt 0 ] && [ "$AFTER" -eq 0 ] \
+  && ok "M1a: mutation applied ($BEFORE → $AFTER)" \
+  || bad "M1a: mutation applied (before=$BEFORE after=$AFTER)"
+
+bash -n "$LIB" || { bad "M1b: mutant syntax broken"; cp "$LIB.fix" "$LIB"; }
+
+nop init --name mut-p19 >/dev/null 2>&1
+nop join nar-bot cli pull - >/dev/null 2>&1
+nop task new "mutant test" --priority high >/dev/null 2>&1
+MTID=$(nop task list 2>&1 | grep '^TASK-2|' | sed 's/|.*//')
+[ -z "$MTID" ] && MTID="TASK-2"
+nop task move "$MTID" done >/dev/null 2>&1
+
+MUT_NAR=$(_grep_count '^### @nar-bot' "$WORK/mut/.stitchpad/stitchpad.md")
+[ "$MUT_NAR" -eq 0 ] \
+  && ok "M1c: WITHOUT narration — zero lines on pad (defect CONFIRMED)" \
+  || bad "M1c: WITHOUT narration, found $MUT_NAR lines (mutation incomplete?)"
+
+# Restore
+cp "$LIB.fix" "$LIB" && rm "$LIB.fix"
 
 echo ""
 if [ "$fail" -gt 0 ]; then

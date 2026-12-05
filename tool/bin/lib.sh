@@ -1447,6 +1447,8 @@ sp_commit() {
       done <<< "$_rp2_hashes"
       [ "$_rp2_ok" -eq 1 ] || return 1
     fi
+    # P19: auto-narrate on successful commit (best-effort, never self-committing)
+    sp_narrate "commit: $msg" 2>/dev/null || true
     return 0
   fi
   # H5b: commit failed (exit != 0). Check HEAD moved AND index is clean.
@@ -1462,7 +1464,11 @@ sp_commit() {
       echo "stitchpad: git commit failed but staged paths NOT in HEAD — write NOT committed (hook may have excluded them)" >&2
       return 1
     fi
-    sgit diff --cached --quiet -- "${paths[@]}" 2>/dev/null && return 0
+    sgit diff --cached --quiet -- "${paths[@]}" 2>/dev/null && {
+      # P19: H5b recovery — commit rc≠0 but bytes ARE committed; narrate + return 0
+      sp_narrate "commit: $msg" 2>/dev/null || true
+      return 0
+    }
   fi
   # C5 failure branch: unborn HEAD, commit rc != 0 but HEAD advanced.
   if [ -z "$_head_before" ] && [ -n "$_head_after" ]; then
@@ -1477,7 +1483,11 @@ sp_commit() {
       echo "stitchpad: git commit failed but staged paths NOT in HEAD (hook on unborn HEAD) — write NOT committed" >&2
       return 1
     fi
-    sgit diff --cached --quiet -- "${paths[@]}" 2>/dev/null && return 0
+    sgit diff --cached --quiet -- "${paths[@]}" 2>/dev/null && {
+      # P19: C5 recovery — unborn HEAD + commit rc≠0 but bytes committed
+      sp_narrate "commit: $msg" 2>/dev/null || true
+      return 0
+    }
   fi
   # H5b: HEAD didn't move. One more BENIGN race before declaring failure
   # (JH4, root-caused with km2's instrumented 30-iteration repro): a
@@ -1493,15 +1503,12 @@ sp_commit() {
   #            tamper class, real git failure) → refuse honestly.
   if [ -n "$_head_after" ] \
      && sgit diff --quiet HEAD -- "${paths[@]}" 2>/dev/null; then
+    # P19: JH4 concurrent-commit race recovery — our bytes are in HEAD
+    sp_narrate "commit: $msg" 2>/dev/null || true
     return 0
   fi
   # H5b: HEAD didn't move and our bytes are not in HEAD — real failure.
   return 1
-  # P19 auto-narration: every durable commit emits a pad line so the operator sees
-  # progress without an agent remembering to narrate. Best-effort and never
-  # self-committing (that doubled commit counts and broke heal-roster).
-  sp_narrate "commit: $1" 2>/dev/null || true
-
 }
 
 # ── Roster parsing (the magic: roster is IN the markdown) ────────────
