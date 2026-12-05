@@ -2009,6 +2009,15 @@ sp_this_surface() {
                            # claim and say-guard must key identically
     done
   fi
+  # GAP 2 terminal-isolation: when STITCHPAD_TERMINAL_NAMESPACE is set,
+  # namespace the surface id so different fixtures with the same inherited
+  # session env vars (STITCHPAD_SESSION, CLAUDE_CODE_SESSION_ID, etc.) get
+  # distinct terminal claim files. Without this, two consecutive test runs
+  # sharing the runner's live session id collide on "REFUSED — terminal
+  # <id> is live as @alice" even when HOME is already fixture-isolated,
+  # because sp_this_surface() returns the LIVE session id in both fixtures.
+  local _ns="${STITCHPAD_TERMINAL_NAMESPACE:-}"
+  [ -n "$_ns" ] && _s="${_ns}:${_s}"
   printf '%s' "$_s"
   return 0
 }
