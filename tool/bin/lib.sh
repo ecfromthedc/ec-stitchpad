@@ -2697,11 +2697,17 @@ sp_watch_generation_write() {
   local lock="$1" generation="$2" tmp="$PAD_STATE/.watch-generation.$$.$RANDOM"
   sp_generation_is_safe "$generation" || return 1
   printf '%s' "$generation" > "$tmp" || return 1
-  [ -d "$lock" ] && [ ! -e "$lock/generation" ] && [ ! -L "$lock/generation" ] \
-    && ln "$tmp" "$lock/generation" 2>/dev/null || {
+  if [ -d "$lock" ] && [ ! -e "$lock/generation" ] && [ ! -L "$lock/generation" ]; then
+    ln "$tmp" "$lock/generation" 2>/dev/null || {
+      _sp39_trace "genwrite-LN-FAILED dir=$([ -d "$lock" ] && echo y || echo n)"
       rm -f "$tmp" 2>/dev/null || true
       return 1
     }
+  else
+    _sp39_trace "genwrite-PRECHECK-FAILED dir=$([ -d "$lock" ] && echo y || echo n)"
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
   rm -f "$tmp" 2>/dev/null || true
 }
 
@@ -2849,6 +2855,7 @@ sp_watch_lock_retire_generation() {
   sp_generation_is_safe "$generation" \
     && [ "$(cat "$lock/generation" 2>/dev/null || true)" = "$generation" ] || return 1
   [ ! -e "$retired" ] || return 1
+  _sp39_trace "retire-MV gen=$generation"
   mv "$lock" "$retired" 2>/dev/null || return 1
   printf '%s\n' "$retired"
 }
@@ -2884,6 +2891,7 @@ sp_watch_generation_cleanup() {
     && [ "$(cat "$lock/generation" 2>/dev/null || true)" = "$generation" ] || return 1
   rm -f "$lock/owner" "$lock/launcher" "$lock/pid" "$lock/ts" "$lock/heartbeat" \
     "$lock/cancel" "$lock/generation" 2>/dev/null || true
+  _sp39_trace "gen-cleanup-RMDIR gen=$generation"
   rmdir "$lock" 2>/dev/null
 }
 
@@ -2920,6 +2928,9 @@ sp_watch_test_barrier_wait() {
   return 1
 }
 
+# KIMI-P39 TRACE (experiment only): append-only deleter telemetry.
+_sp39_trace() { printf '%s %s %s\n' "$(date +%s%N)" "$$" "$1" >> "${STITCHPAD_P39_TRACE:-/dev/null}" 2>/dev/null || true; }
+
 sp_watch_empty_lock_reclaim() {
   local lock="$1" now mtime age
   [ -d "$lock" ] || return 1
@@ -2927,7 +2938,8 @@ sp_watch_empty_lock_reclaim() {
   now="$(date +%s)"
   mtime="$(stat -f %m "$lock" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || echo "$now")"
   age=$((now - mtime))
-  [ "$age" -ge "$STITCHPAD_WATCH_START_GRACE" ] || return 1
+  [ "$age" -ge "$STITCHPAD_WATCH_START_GRACE" ] || { _sp39_trace "empty-reclaim-REFUSE age=$age"; return 1; }
+  _sp39_trace "empty-reclaim-RMDIR age=$age"
   rmdir "$lock" 2>/dev/null
 }
 
@@ -3216,6 +3228,10 @@ sp_stop_watchers_for_pad() {
   else
     # Only an empty pre-generation startup lock is safe to remove without
     # ownership evidence.
+    if [ -n "${STITCHPAD_P39_STOP_BARRIER:-}" ]; then
+      while [ ! -f "$STITCHPAD_P39_STOP_BARRIER.go" ]; do sleep 0.01; done
+    fi
+    _sp39_trace "stop-else-RMDIR dir=$([ -d "$watch_lock" ] && echo y || echo n)"
     rmdir "$watch_lock" 2>/dev/null || true
   fi
   while IFS='|' read -r p sha start64 command64; do
