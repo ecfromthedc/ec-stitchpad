@@ -658,6 +658,12 @@ sp_ticker_stop_owned() {
 # stale lock so a crashed writer can't wedge the pad forever.
 SP_LOCK_TIMEOUT="${SP_LOCK_TIMEOUT:-5}"   # seconds to wait for the lock
 SP_LOCK_STALE="${SP_LOCK_STALE:-30}"      # seconds before a held lock is "stale"
+SP_LOCK_EMPTY_STALE="${SP_LOCK_EMPTY_STALE:-3}"  # seconds before an EMPTY (no owner) lock is reclaimed
+# TASK-14 / F1: an empty lock (mkdir succeeded but owner never written) is a
+# SIGKILL artifact. The owner-write happens immediately after mkdir in sp_lock
+# (no blocking I/O between them), so a window > SP_LOCK_EMPTY_STALE means the
+# holder was definitely killed. Reclaim promptly instead of waiting the full
+# SP_LOCK_STALE (30s) — the pad is wedged for all writers during that window.
 _SP_LOCK_DIR=""
 _SP_LOCK_GENERATION=""
 _SP_LOCK_PID=""
@@ -788,8 +794,16 @@ sp_lock() {
           rmdir "$lock" 2>/dev/null || true
           [ -d "$lock" ] || continue
         fi
+      elif [ ! -f "$lock/owner" ] && [ "$age" -ge "$SP_LOCK_EMPTY_STALE" ]; then
+        # TASK-14 / F1: empty lock (no owner file ever written) — the holder
+        # was SIGKILLed between mkdir and owner-write, or crashed before
+        # the owner manifest was published.  The window between mkdir and
+        # owner-write is a few hundred ms at most (pid capture + printf).
+        # SP_LOCK_EMPTY_STALE (3s) is 10x that window — reclaim immediately.
+        rmdir "$lock" 2>/dev/null || true
+        [ -d "$lock" ] || continue
       elif [ "$age" -ge "$SP_LOCK_STALE" ]; then
-        # Fallback: age-based stale-break for pre-generation or empty locks.
+        # Fallback: age-based stale-break for non-empty unknown locks.
         # Non-empty unknown locks fail closed because their contents are not
         # ownership proof.
         rmdir "$lock" 2>/dev/null || true

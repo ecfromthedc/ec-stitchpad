@@ -1820,14 +1820,22 @@ PY
       echo "stitchpad: session registry write failed — rolled back; message NOT posted" >&2
       exit 1
     fi
-    _say_subject="$from: $(printf '%s' "$text" | tr '\n' ' ' | cut -c1-60)"
-    _say_commit_rc=0
-    if [ -n "$_captured_epoch" ]; then
-      GIT_COMMITTER_DATE="@$_captured_epoch" GIT_AUTHOR_DATE="@$_captured_epoch" \
-        sp_commit "$_say_subject" || _say_commit_rc=$?
-    else
-      sp_commit "$_say_subject" || _say_commit_rc=$?
-    fi
+            _say_subject="$from: $(printf '%s' "$text" | tr '\n' ' ' | cut -c1-60)"
+            _say_commit_rc=0
+            # TASK-14 / F1 atomicity gate: capture HEAD BEFORE sp_commit so
+            # the post-commit verification can distinguish "commit happened"
+            # from "commit no-op'd" (HEAD unchanged).  sp_commit returning 0
+            # without advancing HEAD (watch.sh already committed the same
+            # bytes, or git diff --cached empty) is still success ONLY if our
+            # message already appears in HEAD — otherwise silent loss (exit 0,
+            # no commit, message never persisted).
+            _say_head_before="$(sgit rev-parse --verify -q HEAD 2>/dev/null || echo "")"
+            if [ -n "$_captured_epoch" ]; then
+              GIT_COMMITTER_DATE="@$_captured_epoch" GIT_AUTHOR_DATE="@$_captured_epoch" \
+                sp_commit "$_say_subject" || _say_commit_rc=$?
+            else
+              sp_commit "$_say_subject" || _say_commit_rc=$?
+            fi
     # FAIL CLOSED the other way: a failed pad commit rolls the registry entry,
     # markers, header, and pad bytes back to the journaled pre-say state, so a
     # retry emits exactly once — never registry/header state for a message that
@@ -1839,6 +1847,24 @@ PY
       echo "stitchpad: pad commit failed — rolled back registry, header, and pad; message NOT posted" >&2
       exit 1
     fi
+            # F1 atomicity: sp_commit returned 0. Verify our message actually
+            # landed in a commit.  If HEAD advanced, sp_commit's own internal
+            # guards (RP-2 blob hash, Z1 path filter, C3 empty-tree) already
+            # proved the write landed.  If HEAD did NOT advance (watch.sh may
+            # have committed the same bytes first, or git diff --cached was
+            # empty), verify our message text appears in the current HEAD
+            # blob.  If it doesn't, this is silent loss: exit 0 with no commit
+            # containing our message.  Fail closed.
+            _say_head_after="$(sgit rev-parse --verify -q HEAD 2>/dev/null || echo "")"
+            if [ "$_say_head_before" = "$_say_head_after" ] && [ -n "$_say_head_after" ]; then
+              if ! sgit show "HEAD:$(basename "$PAD_MD")" 2>/dev/null | grep -qF "$text" 2>/dev/null; then
+                sp_session_registry_journal_rollback "$_say_journal" "$_say_sid"
+                sp_unlock
+                _say_record failed
+                echo "stitchpad: ATOMICITY GUARD — sp_commit succeeded but HEAD did not advance and message text is not in HEAD (silent loss prevented); rolled back" >&2
+                exit 1
+              fi
+            fi
     sp_session_registry_journal_commit "$_say_journal"
     # Posting IS the reply — clear both dropped-turn markers (the pending re-block
     # bound AND the delivered_no_reply visibility flag) so a reply resolves them and

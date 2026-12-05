@@ -324,7 +324,7 @@ for _ in $(seq 1 100); do [ -f "$lock_barrier.ready" ] && break; sleep 0.02; don
   || bad "lock crash seam reached before owner publication"
 kill -KILL "$writer_pid" 2>/dev/null || true; wait "$writer_pid" 2>/dev/null || true; writer_pid=""
 check "pre-owner SIGKILL leaves target byte-exact" "$(cksum < "$PAD")" "$pad_before_lock_kill"
-SP_LOCK_STALE=0 sp say 'writer after empty-lock crash' >/dev/null 2>&1 \
+SP_LOCK_STALE=0 SP_LOCK_EMPTY_STALE=0 sp say 'writer after empty-lock crash' >/dev/null 2>&1 \
   && ok "next writer reclaims empty crashed lock at stale=0" \
   || bad "next writer reclaims empty crashed lock at stale=0"
 grep -q 'writer after empty-lock crash' "$PAD" \
