@@ -13,6 +13,7 @@ set -euo pipefail
 
 unset HERDR_PANE_ID HERDR_SESSION HERDR_WINDOW 2>/dev/null || true
 export STITCHPAD_HEARTBEAT_AUTOSTART=0
+export STITCHPAD_STEAL=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SP="$ROOT/tool/bin/stitchpad"
@@ -22,7 +23,7 @@ passed=0; failed=0
 ok()  { passed=$((passed+1)); printf '  PASS %s\n' "$1"; }
 bad() { failed=$((failed+1)); printf '  FAIL %s\n' "$1"; }
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/rc1-cfix.XXXXXX")"
+tmp="$(mktemp -d "${_tdir}/rc1-cfix.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home"; mkdir -p "$HOME"
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+_tdir="${TMPDIR:-/tmp}"; _tdir="${_tdir%/}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SP="$ROOT/tool/bin/stitchpad"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/stitchpad-reset-recovery.XXXXXX")"
+tmp="$(mktemp -d "${_tdir}/stitchpad-reset-recovery.XXXXXX")"
 foreign_pid=""
 reset_pid=""
 cleanup() {
@@ -27,6 +28,7 @@ trap cleanup EXIT
 mkdir -p "$tmp/home"
 export HOME="$tmp/home"
 export STITCHPAD_HEARTBEAT_AUTOSTART=0
+export STITCHPAD_STEAL=1
 unset HERDR_PANE_ID HERDR_TAB_ID HERDR_ENV HERDR_SOCKET_PATH HERDR_WORKSPACE_ID 2>/dev/null || true
 
 fail() { echo "FAIL: $*" >&2; exit 1; }

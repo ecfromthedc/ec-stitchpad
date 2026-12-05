@@ -18,7 +18,7 @@ set -uo pipefail
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SP="$HERE/../tool/bin/stitchpad"
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-elr.XXXXXX")"
+WORK="$(mktemp -d "${_tdir}/sp-elr.XXXXXX")"
 writer_pid=""
 crash_pid=""
 cleanup() {
@@ -192,7 +192,7 @@ grep -q 'writer A' "$pad_md" && grep -q 'writer B' "$pad_md" \
 # ── G3 (MUTANT): remove empty-lock reclaim → next post gets timeout ─────
 echo "--- G3: mutant (no empty-lock reclaim) ---"
 
-WORK2="$(mktemp -d "${TMPDIR:-/tmp}/sp-elr2.XXXXXX")"
+WORK2="$(mktemp -d "${_tdir}/sp-elr2.XXXXXX")"
 PAD_DIR2="$WORK2/.stitchpad"
 LOCK2="$PAD_DIR2/.state/.lock"
 HOME="$WORK/home" STITCHPAD_NAME=tester STITCHPAD_PAD_DIR="$PAD_DIR2" \

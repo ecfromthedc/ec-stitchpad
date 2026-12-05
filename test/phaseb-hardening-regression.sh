@@ -94,7 +94,7 @@ echo ""
 # ============================================================================
 echo "--- C1: stale-journal recovery ---"
 
-C1_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard-c1.XXXXXX")"
+C1_WORK="$(mktemp -d "${_tdir}/sp-hard-c1.XXXXXX")"
 C1_CLEAN="rm -rf $C1_WORK"
 trap "$C1_CLEAN" EXIT
 
@@ -106,6 +106,7 @@ C1_GIT="$C1_PAD_DIR/stitchpad-git"
 
 export STITCHPAD_PAD_DIR="$C1_PAD_DIR"
 export STITCHPAD_HEARTBEAT_AUTOSTART=0
+export STITCHPAD_STEAL=1
 export HOME="$C1_WORK/home"
 mkdir -p "$HOME"
 unset STITCHPAD_SESSION CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID 2>/dev/null || true
@@ -174,7 +175,7 @@ C1_ORPHANS2="$(find "$C1_PAD_STATE" -maxdepth 1 -name '.registry-journal.*' -typ
 echo ""
 echo "--- C2: state-root swap detection ---"
 
-C2_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard-c2.XXXXXX")"
+C2_WORK="$(mktemp -d "${_tdir}/sp-hard-c2.XXXXXX")"
 C2_CLEAN="rm -rf $C2_WORK $C1_WORK"
 trap "$C2_CLEAN" EXIT
 
@@ -236,7 +237,7 @@ fi
 echo ""
 echo "--- C3: blast radius / hook gating ---"
 
-C3_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard-c3.XXXXXX")"
+C3_WORK="$(mktemp -d "${_tdir}/sp-hard-c3.XXXXXX")"
 C3_CLEAN="rm -rf $C3_WORK $C2_WORK $C1_WORK"
 trap "$C3_CLEAN" EXIT
 
@@ -318,7 +319,7 @@ echo "$C3_JOIN2_OUT" | grep -q "commit did not complete\|roster commit\|injected
 echo ""
 echo "--- C4: leave roster-edit write failure ---"
 
-C4_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard-c4.XXXXXX")"
+C4_WORK="$(mktemp -d "${_tdir}/sp-hard-c4.XXXXXX")"
 C4_CLEAN="rm -rf $C4_WORK $C3_WORK $C2_WORK $C1_WORK"
 trap "$C4_CLEAN" EXIT
 

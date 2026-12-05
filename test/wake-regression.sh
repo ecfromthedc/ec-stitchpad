@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+_tdir="${TMPDIR:-/tmp}"; _tdir="${_tdir%/}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SP="$ROOT/tool/bin/stitchpad"
@@ -50,7 +51,7 @@ wait_for_fswatch() {
 }
 
 HOST_HOME="$HOME"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/stitchpad-wake-regression.XXXXXX")"
+tmp="$(mktemp -d "${_tdir}/stitchpad-wake-regression.XXXXXX")"
 mkdir -p "$tmp/home"
 export HOME="$tmp/home"
 

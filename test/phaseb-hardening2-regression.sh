@@ -57,7 +57,7 @@ echo ""
 # ============================================================================
 echo "--- R1: cross-seat corruption (stamped sid) ---"
 
-R1_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard2-r1.XXXXXX")"
+R1_WORK="$(mktemp -d "${_tdir}/sp-hard2-r1.XXXXXX")"
 trap 'rm -rf "$R1_WORK" "$R2_WORK" "$R3_WORK" "$R4_WORK"' EXIT
 
 make_pad "$R1_WORK/test-pad" "r1-pad"
@@ -67,6 +67,7 @@ R1_PAD_STATE="$R1_PAD_DIR/.state"
 
 export STITCHPAD_PAD_DIR="$R1_PAD_DIR"
 export STITCHPAD_HEARTBEAT_AUTOSTART=0
+export STITCHPAD_STEAL=1
 export HOME="$R1_WORK/home"
 mkdir -p "$HOME"
 unset STITCHPAD_SESSION CLAUDE_CODE_SESSION_ID CODEX_SESSION_ID 2>/dev/null || true
@@ -118,7 +119,7 @@ STITCHPAD_SESSION="$R1_SID_B" sp_session_registry_journal_recover 2>/dev/null
 echo ""
 echo "--- R2: anonymous recovery (no sid in env) ---"
 
-R2_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard2-r2.XXXXXX")"
+R2_WORK="$(mktemp -d "${_tdir}/sp-hard2-r2.XXXXXX")"
 
 make_pad "$R2_WORK/test-pad" "r2-pad"
 R2_PAD_DIR="$R2_WORK/test-pad/.stitchpad"
@@ -170,7 +171,7 @@ sp_session_registry_journal_recover 2>/dev/null
 echo ""
 echo "--- R3: stale-restore SEVERE (HEAD advanced past base) ---"
 
-R3_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard2-r3.XXXXXX")"
+R3_WORK="$(mktemp -d "${_tdir}/sp-hard2-r3.XXXXXX")"
 
 make_pad "$R3_WORK/test-pad" "r3-pad"
 R3_PAD_DIR="$R3_WORK/test-pad/.stitchpad"
@@ -231,7 +232,7 @@ grep -q "CRASHED SAY" "$R3_PAD_MD" && ok "R3d: live state not touched by refused
 echo ""
 echo "--- R4: fresh-directory swap (unreachable journal fails closed) ---"
 
-R4_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sp-hard2-r4.XXXXXX")"
+R4_WORK="$(mktemp -d "${_tdir}/sp-hard2-r4.XXXXXX")"
 
 make_pad "$R4_WORK/test-pad" "r4-pad"
 R4_PAD_DIR="$R4_WORK/test-pad/.stitchpad"
