@@ -134,7 +134,7 @@ run_suite() {
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
-# META-GATE: detect unregistered suites (test file exists but NO baseline
+# META-GATE 1: detect unregistered suites (test file exists but NO baseline
 # and NOT quarantined).  This MUST fail the tripwire — every gate must be
 # gated, or the gate itself is unenforceable.
 # ═══════════════════════════════════════════════════════════════════════════
@@ -163,6 +163,47 @@ if [ ${#UNREGISTERED[@]} -gt 0 ]; then
   echo "  3. OR add to test/suite-quarantine.txt with a one-line reason."
   echo ""
   echo "Every gate must have a baseline. Ungated gates are impossible."
+  exit 1
+fi
+
+# ═══════════════════════════════════════════════════════════════════════════
+# META-GATE 2: detect UNMEASURED baselines.  A suite with a '? ?' baseline
+# has never been measured — the tripwire has no reference count to compare
+# against.  This MUST fail.  A framework that reports coverage it is not
+# actually checking is false-success at the harness level.
+# ═══════════════════════════════════════════════════════════════════════════
+UNMEASURED=()
+for suite in "${ALL_SUITES[@]}"; do
+  # Only check suites that have a baseline but it is '?'
+  has_baseline "$suite" || continue
+  is_quarantined "$suite" && continue
+  blp="$(baseline_pass "$suite")"
+  [ "$blp" = "?" ] && UNMEASURED+=("$suite")
+done
+
+if [ ${#UNMEASURED[@]} -gt 0 ]; then
+  echo "==========================================="
+  echo "  TRIPWIRE: UNMEASURED BASELINES DETECTED"
+  echo "==========================================="
+  echo ""
+  echo "The following suites have a '? ?' baseline in test/suite-baseline.txt —"
+  echo "their true pass/fail counts have NEVER been measured. The tripwire has no"
+  echo "reference to compare against and silently reports MEASURED instead of"
+  echo "enforcing.  This is false-success at the harness level."
+  echo ""
+  for u in "${UNMEASURED[@]}"; do
+    echo "  • $u"
+  done
+  echo ""
+  echo "ACTION REQUIRED:"
+  echo "  1. Run each suite on a quiet machine (mkdtemp failures = VOID, re-run)."
+  echo "  2. Record the true pass/fail count in test/suite-baseline.txt."
+  echo "  3. For RED suites: record their TRUE current counts — do NOT quarantine"
+  echo "     a real regression to make the board green. Quarantine is for"
+  echo "     suites that CANNOT run in automation (daemon/terminal requirements)."
+  echo "  4. OR add to test/suite-quarantine.txt with a one-line named reason."
+  echo ""
+  echo "No suite may remain '?' in the baseline."
   exit 1
 fi
 
@@ -231,12 +272,13 @@ while IFS='|' read -r suite obs_p obs_f obs_rc; do
     continue
   fi
 
-  # Baseline check
-  if [ "$bl_p" = "?" ]; then
-    # Suite is baselined as "? ?" — measured but not yet locked. Show as MEASURED.
-    printf "%-41s %10s %10s %10s %-16s\n" "$suite" "?" "${obs_p} pass (${obs_f} fail)" "0" "MEASURED"
-    PARSED=$((PARSED + 1))
-    continue
+          # Baseline check
+          if [ "$bl_p" = "?" ]; then
+            # Should never reach here (meta-gate 2 catches before running),
+            # but belt-and-suspenders: '?' baseline at runtime = FAIL.
+            FAILS=$((FAILS + 1))
+            printf "%-41s %10s %10s %10s %-16s\n" "$suite" "?" "${obs_p} pass (${obs_f} fail)" "?" "UNMEASURED"
+            continue
   fi
 
   PARSED=$((PARSED + 1))
@@ -301,13 +343,13 @@ if [ "$FAILS" -gt 0 ]; then
   echo ""
   echo "  STATUS key:"
   echo "    GREEN         pass count matches baseline, failures ≤ baseline, exit 0"
-  echo "    MEASURED      measured but baseline is '?' — not yet locked"
   echo "    REGRESSION    pass count dropped vs baseline"
   echo "    INFLATED      pass count exceeds baseline (unexplained increase)"
   echo "    MORE-FAILURES pass count matches but failure count increased"
   echo "    EXIT-CODE     pass/fail counts match baseline but suite exited non-zero"
   echo "    CRASHED       no parseable RESULTS line + non-zero exit"
   echo "    FORMAT-DRIFT  no parseable RESULTS line + exit 0 — format changed"
+  echo "    UNMEASURED    baseline is '? ?' — never measured (belt-and-suspenders)"
   echo "    VOID          mkdtemp failed — environment contention, re-run"
   echo ""
   echo "  When baseline is intentionally changed, update test/suite-baseline.txt."
