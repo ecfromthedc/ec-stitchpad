@@ -6,19 +6,28 @@
 #   STITCHPAD_RELAY=... STITCHPAD_TOKEN=... bridge-push-once.sh <path/to/.stitchpad>
 set -uo pipefail
 RELAY="${STITCHPAD_RELAY:?set STITCHPAD_RELAY}"
+# The token is read with xtrace off (a `bash -x` trace would print it), checked, and then removed
+# from the environment, so no child (curl, stitchpad, jq) inherits it. A line break would start a
+# second curl config line, so it is refused instead of quoted.
+case $- in *x*) _sp_xt=1; set +x;; *) _sp_xt=0;; esac
 TOKEN="${STITCHPAD_TOKEN:?set STITCHPAD_TOKEN}"
+unset STITCHPAD_TOKEN PASTURE_TOKEN
+case "$TOKEN" in *$'\n'*|*$'\r'*) echo "STITCHPAD_TOKEN contains a line break; refusing" >&2; exit 2;; esac
+[ "$_sp_xt" = 1 ] && set -x
+
 padd="${1:?usage: bridge-push-once.sh <path/to/.stitchpad>}"
 SP="$(command -v stitchpad || echo "$HOME/.stitchpad/bin/stitchpad")"
 
 # The token never goes on a command line: any local user can read every process's argv with
 # `ps`. curl reads the header from a config file that is a pipe (`-K <(...)`), so its argv only
 # shows /dev/fd/N; printf is a bash builtin, so no process carries the token either. Not stdin:
-# the push calls already send their body there (--data-binary @-). A line break in the token
-# would start a second curl config line, so it is refused here instead of quoted.
-case "$TOKEN" in *$'\n'*|*$'\r'*) echo "STITCHPAD_TOKEN contains a line break; refusing" >&2; exit 2;; esac
-auth_cfg() { local t="${TOKEN//\\/\\\\}"; t="${t//\"/\\\"}"; printf 'header = "authorization: Bearer %s"\n' "$t"; }
+# the push calls already send their body there (--data-binary @-).
+auth_cfg() {
+  case $- in *x*) set +x;; esac
+  local t="${TOKEN//\\/\\\\}"; t="${t//\"/\\\"}"
+  printf 'header = "authorization: Bearer %s"\n' "$t"
+}
 api() { curl -fsS -K <(auth_cfg) -H "content-type: application/json" "$@"; }
-
 
 PADMD="$padd/pasture.md"; [ -f "$PADMD" ] || PADMD="$padd/stitchpad.md"; [ -f "$PADMD" ] || exit 0
 name="$(basename "$(dirname "$padd")")"            # pad name = project dir
