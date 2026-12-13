@@ -10,7 +10,15 @@ TOKEN="${STITCHPAD_TOKEN:?set STITCHPAD_TOKEN}"
 padd="${1:?usage: bridge-push-once.sh <path/to/.stitchpad>}"
 SP="$(command -v stitchpad || echo "$HOME/.stitchpad/bin/stitchpad")"
 
-api() { curl -fsS -H "authorization: Bearer $TOKEN" -H "content-type: application/json" "$@"; }
+# The token never goes on a command line: any local user can read every process's argv with
+# `ps`. curl reads the header from a config file that is a pipe (`-K <(...)`), so its argv only
+# shows /dev/fd/N; printf is a bash builtin, so no process carries the token either. Not stdin:
+# the push calls already send their body there (--data-binary @-). A line break in the token
+# would start a second curl config line, so it is refused here instead of quoted.
+case "$TOKEN" in *$'\n'*|*$'\r'*) echo "STITCHPAD_TOKEN contains a line break; refusing" >&2; exit 2;; esac
+auth_cfg() { local t="${TOKEN//\\/\\\\}"; t="${t//\"/\\\"}"; printf 'header = "authorization: Bearer %s"\n' "$t"; }
+api() { curl -fsS -K <(auth_cfg) -H "content-type: application/json" "$@"; }
+
 
 PADMD="$padd/pasture.md"; [ -f "$PADMD" ] || PADMD="$padd/stitchpad.md"; [ -f "$PADMD" ] || exit 0
 name="$(basename "$(dirname "$padd")")"            # pad name = project dir
