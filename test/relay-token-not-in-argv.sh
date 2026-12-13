@@ -15,7 +15,8 @@
 #      `ps -ww` snapshot of the whole process table taken mid-run holds the token nowhere
 #   3. a token with a line break (LF or CR) is refused, never turned into extra curl config lines
 #   4. `bash -x` does not print the token
-#   5. a REAL curl, against a local perl listener, sends a token with " and \ in it byte-exact
+#   5. a REAL curl, against a local perl listener, sends a token with " and \ in it byte-exact,
+#      and a ~/.curlrc asking for verbose/trace output never sees the header
 #   Zero-run guards: the shim and the listener must have been called, or the test proves nothing.
 set -uo pipefail
 
@@ -109,6 +110,8 @@ else pass "bash -x trace holds no token"; fi
 # 5. real curl, real header bytes: a one-shot perl listener records the request headers
 SPECIAL='tok"q\b-'"$$"
 : > "$T/req"; rm -f "$T/port"
+# a leftover ~/.curlrc with verbose + trace must not get to see the header
+printf "verbose\ntrace-ascii = \"%s\"\n" "$T/curltrace" > "$T/home/.curlrc"
 perl -MIO::Socket::INET -e '
   my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Listen => 5, ReuseAddr => 1) or die "listen: $!";
   open my $p, ">", "$ARGV[0].tmp" or die; print $p $s->sockport, "\n"; close $p; rename "$ARGV[0].tmp", $ARGV[0];
@@ -124,12 +127,14 @@ LISTEN_PID=$!
 for _ in $(seq 1 40); do [ -s "$T/port" ] && break; perl -e 'select(undef,undef,undef,0.1)'; done
 port=$(cat "$T/port" 2>/dev/null)
 PATH="$REALPATH" STITCHPAD_RELAY="http://127.0.0.1:${port:-9}" STITCHPAD_TOKEN="$SPECIAL" \
-  /bin/bash "$ROOT/tool/relay/bridge-push-once.sh" "$PAD" >/dev/null 2>&1
+  /bin/bash "$ROOT/tool/relay/bridge-push-once.sh" "$PAD" >/dev/null 2> "$T/curlerr"
 kill "$LISTEN_PID" 2>/dev/null; wait "$LISTEN_PID" 2>/dev/null; LISTEN_PID=""
 got=$(tr -d '\r' < "$T/req" | sed -n 's/^[Aa]uthorization: Bearer //p' | head -1)
 if [ ! -s "$T/req" ]; then bad "real curl never reached the listener (zero-run)"
 elif [ "$got" = "$SPECIAL" ]; then pass "real curl sends a token with \" and \\ byte-exact"
 else bad "real curl sent a different token than it was given"; fi
+if [ -e "$T/curltrace" ] || grep -qF "$SPECIAL" "$T/curlerr"; then bad "~/.curlrc verbose/trace exposed the header"
+else pass "~/.curlrc verbose/trace is ignored (no trace, no header on stderr)"; fi
 
 echo
 echo "Results: $np passed, $nf failed"

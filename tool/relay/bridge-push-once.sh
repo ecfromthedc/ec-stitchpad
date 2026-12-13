@@ -21,13 +21,14 @@ SP="$(command -v stitchpad || echo "$HOME/.stitchpad/bin/stitchpad")"
 # The token never goes on a command line: any local user can read every process's argv with
 # `ps`. curl reads the header from a config file that is a pipe (`-K <(...)`), so its argv only
 # shows /dev/fd/N; printf is a bash builtin, so no process carries the token either. Not stdin:
-# the push calls already send their body there (--data-binary @-).
+# the push calls already send their body there (--data-binary @-). `-q` (first) skips ~/.curlrc, whose
+# `verbose` or `trace` would print the header.
 auth_cfg() {
   case $- in *x*) set +x;; esac
   local t="${TOKEN//\\/\\\\}"; t="${t//\"/\\\"}"
   printf 'header = "authorization: Bearer %s"\n' "$t"
 }
-api() { curl -fsS -K <(auth_cfg) -H "content-type: application/json" "$@"; }
+api() { curl -q -fsS -K <(auth_cfg) -H "content-type: application/json" "$@"; }
 
 PADMD="$padd/pasture.md"; [ -f "$PADMD" ] || PADMD="$padd/stitchpad.md"; [ -f "$PADMD" ] || exit 0
 name="$(basename "$(dirname "$padd")")"            # pad name = project dir
