@@ -53,7 +53,9 @@ SHIM
 chmod +x "$T/bin/curl"
 REALPATH="$PATH"
 export SHIM_LOG="$T" PATH="$T/bin:$PATH" HOME="$T/home" OCEAN_DAEMON_URL="http://127.0.0.1:9"
-export STITCHPAD_RELAY="http://127.0.0.1:9" STITCHPAD_TOKEN="$TOK"
+# TOKEN is exported too: a script that reassigns an inherited exported TOKEN would pass the real
+# token to every child under that name
+export STITCHPAD_RELAY="http://127.0.0.1:9" STITCHPAD_TOKEN="$TOK" TOKEN="placeholder"
 
 ( cd "$T/ws/proj" && "$SP" init --name proj >/dev/null 2>&1 )
 PAD="$T/ws/proj/.stitchpad"

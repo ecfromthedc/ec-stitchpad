@@ -10,6 +10,7 @@ RELAY="${STITCHPAD_RELAY:?set STITCHPAD_RELAY}"
 # from the environment, so no child (curl, stitchpad, jq) inherits it. A line break would start a
 # second curl config line, so it is refused instead of quoted.
 case $- in *x*) _sp_xt=1; set +x;; *) _sp_xt=0;; esac
+unset TOKEN   # an inherited, exported TOKEN would keep its export flag and leak to children
 TOKEN="${STITCHPAD_TOKEN:?set STITCHPAD_TOKEN}"
 unset STITCHPAD_TOKEN PASTURE_TOKEN
 case "$TOKEN" in *$'\n'*|*$'\r'*) echo "STITCHPAD_TOKEN contains a line break; refusing" >&2; exit 2;; esac
