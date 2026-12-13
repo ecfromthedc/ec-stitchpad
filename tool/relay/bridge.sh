@@ -18,7 +18,16 @@ if [ "${STITCHPAD_BRIDGE_PRINT_ROOTS:-${PASTURE_BRIDGE_PRINT_ROOTS:-0}}" = "1" ]
   exit 0
 fi
 RELAY="${STITCHPAD_RELAY:?set STITCHPAD_RELAY}"
+# The token is read with xtrace off (a `bash -x` trace would print it), checked, and then removed
+# from the environment, so no child (curl, stitchpad, jq) inherits it. A line break would start a
+# second curl config line, so it is refused instead of quoted.
+case $- in *x*) _sp_xt=1; set +x;; *) _sp_xt=0;; esac
+unset TOKEN   # an inherited, exported TOKEN would keep its export flag and leak to children
 TOKEN="${STITCHPAD_TOKEN:?set STITCHPAD_TOKEN}"
+unset STITCHPAD_TOKEN PASTURE_TOKEN
+case "$TOKEN" in *$'\n'*|*$'\r'*) echo "STITCHPAD_TOKEN contains a line break; refusing" >&2; exit 2;; esac
+[ "$_sp_xt" = 1 ] && set -x
+
 SP="$(command -v stitchpad || echo "$HOME/.stitchpad/bin/stitchpad")"
 INTERVAL="${STITCHPAD_BRIDGE_INTERVAL:-3}"
 
@@ -34,7 +43,17 @@ bridge_prev_path() {
 # test hook: print the resolved prev path and exit (no token/network needed)
 [ "${BRIDGE_PRINT_PREV_PATH:-0}" = "1" ] && { bridge_prev_path; echo; exit 0; }
 
-api() { curl -fsS -H "authorization: Bearer $TOKEN" -H "content-type: application/json" "$@"; }
+# The token never goes on a command line: any local user can read every process's argv with
+# `ps`. curl reads the header from a config file that is a pipe (`-K <(...)`), so its argv only
+# shows /dev/fd/N; printf is a bash builtin, so no process carries the token either. Not stdin:
+# the push calls already send their body there (--data-binary @-). `-q` (first) skips ~/.curlrc, whose
+# `verbose` or `trace` would print the header.
+auth_cfg() {
+  case $- in *x*) set +x;; esac
+  local t="${TOKEN//\\/\\\\}"; t="${t//\"/\\\"}"
+  printf 'header = "authorization: Bearer %s"\n' "$t"
+}
+api() { curl -q -fsS -K <(auth_cfg) -H "content-type: application/json" "$@"; }
 
 # find all .stitchpad pads under the roots, excluding scratch pads (P18)
 find_pads() {
