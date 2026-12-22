@@ -21,6 +21,10 @@
 #   G5  the quarantine bound exists and is finite
 #   G6  no pkill / kill -9 / rm -rf anywhere in the keeper
 #   G7  MUTANT: let the keeper consume a mention -> G3 goes RED
+#   G9  task wakes that change nothing back off (15 min doubling to 6 h) and never stop for good
+#   G10 a session the daemon does not have costs no lookups
+#   G11 the mention answer is reused only while the pad and cursor are unchanged
+#   G12 a run that is out of time resumes at the next seat
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -165,6 +169,71 @@ G8EOF
     && ok "G8c a missing task file counts 0, not empty or an error" \
     || bad "G8c missing task file returned '$_g8_missing', expected 0"
 fi
+
+# ── G9-G12  a real run against a fake daemon ────────────────────────────────
+# Fake daemon: live-* sessions are idle, busy-* are busy, anything else is a 404. Fake CLI: a roster and a
+# mention oracle that counts its calls. Fake heartbeat: accepts every wake and records it.
+FD="$TMP/fd"; FP="$FD/repo/.stitchpad"; mkdir -p "$FP/.state" "$FD/state"
+cat > "$FD/daemon.py" <<'PY'
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        sid = self.path.rstrip('/').split('/')[-1]
+        code, body = 200, {"ok": True, "session": {"turns": 1}}
+        if sid.startswith('busy-'): body["session"]["active_turn"] = {"id": 1}
+        elif sid != 'health' and not sid.startswith('live-'):
+            code, body = 404, {"ok": False, "error": "session not found"}
+        b = json.dumps(body).encode()
+        self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+open(sys.argv[1], 'w').write(str(s.server_port)); s.serve_forever()
+PY
+python3 "$FD/daemon.py" "$FD/port" & FD_PID=$!
+trap 'kill "$FD_PID" 2>/dev/null; cleanup' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$FD/port" ] && break; sleep 0.25; done
+printf '#!/bin/bash\n[ "$1" = roster ] && { echo "worker|ocean|push|x"; echo "ghost|ocean|push|x"; exit 0; }\n[ "$1" = wake ] && { echo "$2" >> "%s/peeks"; cat "%s/ordinal" 2>/dev/null; }\nexit 0\n' "$FD" "$FD" > "$FD/sp"
+printf '#!/bin/bash\necho "$*" >> "%s/wakes"\necho "{\\"ok\\": true}"\n' "$FD" > "$FD/hb"
+chmod +x "$FD/sp" "$FD/hb"
+echo "$FD/repo" > "$FD/conf"; echo pad > "$FP/stitchpad.md"
+printf '```task T1\nstatus: todo\nassignee: worker\n```\n' > "$FP/tasks.md"
+printf 'live-1' > "$FP/.state/ocean-session.worker"; printf 'dead-1' > "$FP/.state/ocean-session.ghost"
+fake_run() { # $1 = keeper; extra env assignments follow
+  local k="$1"; shift
+  env HOME="$FD" SEAT_KEEPER_CONF="$FD/conf" SEAT_KEEPER_LOG="$FD/state/keeper.log" SEAT_KEEPER_SP="$FD/sp" \
+    OCEAN_HEARTBEAT_BIN="$FD/hb" OCEAN_DAEMON_URL="http://127.0.0.1:$(cat "$FD/port")" "$@" /bin/bash "$k" >/dev/null 2>&1
+}
+n_of() { [ -f "$1" ] && wc -l < "$1" | tr -d ' ' || echo 0; }
+ago() { echo $(( $(date +%s) - $2 )) > "$FP/.state/keeper-last.$1"; }
+
+fake_run "$KEEPER"
+[ "$(n_of "$FD/wakes")" = 1 ] && ok "G9 an idle seat with an open task is woken" || bad "G9 expected 1 wake, got $(n_of "$FD/wakes")"
+ago worker 1000; fake_run "$KEEPER"
+[ "$(n_of "$FD/wakes")" = 1 ] && ok "G9b no second wake at 1000 s: the first one changed nothing, so the wait doubled" \
+  || bad "G9b woke again after 1000 s: $(n_of "$FD/wakes") wakes"
+ago worker 1900; fake_run "$KEEPER"
+[ "$(n_of "$FD/wakes")" = 2 ] && ok "G9c it is still retried once the longer wait is over" || bad "G9c expected 2 wakes, got $(n_of "$FD/wakes")"
+echo "40 1" > "$FP/.state/keeper-tstrike.worker"; ago worker 21700; fake_run "$KEEPER"
+[ "$(n_of "$FD/wakes")" = 3 ] && ok "G9d the wait is capped: a seat is never abandoned" || bad "G9d expected 3 wakes, got $(n_of "$FD/wakes")"
+printf 'busy-1' > "$FP/.state/ocean-session.worker"; fake_run "$KEEPER"
+[ ! -f "$FP/.state/keeper-tstrike.worker" ] && ok "G9e a seat seen working starts again from the short wait" || bad "G9e backoff survived a busy seat"
+printf 'live-1' > "$FP/.state/ocean-session.worker"
+echo "3 1" > "$FP/.state/keeper-tstrike.worker"; echo 4 > "$FD/ordinal"; echo changed >> "$FP/stitchpad.md"; ago worker 700; fake_run "$KEEPER"
+[ "$(n_of "$FD/wakes")" = 4 ] && ok "G9f a new mention is delivered at once, even during task backoff" || bad "G9f mention held back: $(n_of "$FD/wakes") wakes"
+
+if grep -q ghost "$FD/peeks"; then bad "G10 the mention lookup ran for a session that does not exist"
+else ok "G10 a dead session gets no mention lookup"; fi
+printf 'live-2' > "$FP/.state/ocean-session.ghost"; fake_run "$KEEPER"
+grep -q ghost "$FD/peeks" && ok "G10b a rebound seat is picked up on the next run" || bad "G10b rebound seat still treated as dead"
+
+p0="$(n_of "$FD/peeks")"; fake_run "$KEEPER"; p1="$(n_of "$FD/peeks")"
+[ "$p1" = "$p0" ] && ok "G11 unchanged pad: the mention answer is reused" || bad "G11 looked up again with nothing changed ($p0 -> $p1)"
+echo 4 > "$FP/.state/seen.worker"; fake_run "$KEEPER"; p2="$(n_of "$FD/peeks")"
+[ "$p2" -gt "$p1" ] && ok "G11b a moved cursor forces a fresh lookup" || bad "G11b stale answer after the cursor moved"
+
+seen_seats=""
+for _ in 1 2 3; do fake_run "$KEEPER" SEAT_KEEPER_BUDGET_S=0; seen_seats="$seen_seats $(cat "$FD/state/.keeper-cursor")"; done
+[ "$seen_seats" = " 1 0 1" ] && ok "G12 out of time: the next run carries on from the next seat, then wraps" || bad "G12 cursor went$seen_seats, expected 1 0 1"
 
 echo ""
 echo "  passed: $pass  failed: $fail"

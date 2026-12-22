@@ -89,6 +89,12 @@ MAX_STRIKES=3         # consecutive no-effect wakes before quarantine
 # Overridable like the rest: the rate limit is right in production (do not spam
 # the log every 2 minutes) and is precisely what stops a suite from ever
 # observing the alert, since the stamp file outlives the run.
+# An "idle with open tasks" wake that changes nothing doubles the wait before the next one, up to this
+# many seconds. Without it a seat that cannot work (out of tokens, dead model) was woken every 15 min forever.
+TASK_MAX_S="${SEAT_KEEPER_TASK_MAX_S:-21600}"
+# Stop before the launcher's 90 s kill and carry on from the same seat next run, so late seats get their turn.
+BUDGET_S="${SEAT_KEEPER_BUDGET_S:-70}"
+GONE_S="${SEAT_KEEPER_GONE_S:-3600}"     # re-check a session the daemon says does not exist this often
 RELOG_S="${SEAT_KEEPER_RELOG_S:-3600}"   # re-log a quarantined/unknown seat at most this often
 
 DRY=0; REPORT=0
@@ -156,7 +162,14 @@ fi
 # --- probe one session: busy | idle | unknown:<reason> ----------------------
 probe_session() {
   local sid="$1" body
-  body=$(curl -sf -m 4 "$DAEMON/v1/agent/sessions/$sid" 2>/dev/null) || { echo "unknown:http-fail"; return; }
+  local code
+  body=$(curl -s -m 4 -w '\n%{http_code}' "$DAEMON/v1/agent/sessions/$sid" 2>/dev/null) || { echo "unknown:http-fail"; return; }
+  code="${body##*$'\n'}"; body="${body%$'\n'*}"
+  case "$code" in
+    200) ;;
+    404) case "$body" in *"session not found"*) echo "gone"; return ;; esac; echo "unknown:http-404"; return ;;
+    *) echo "unknown:http-fail"; return ;;
+  esac
   [ -z "$body" ] && { echo "unknown:empty-body"; return; }
   printf '%s' "$body" | python3 -c '
 import json, sys
@@ -213,6 +226,36 @@ except Exception:
 #
 # Posted ONCE per session (marker file keyed by session id), because a seat
 # nagged every two minutes for its last twenty turns would spend them replying.
+# One roster read per pad per run (it was two CLI calls per seat).
+ROSTER_REPO=""; ROSTER_NAMES=""
+load_roster() {
+  ROSTER_REPO="$1"
+  ROSTER_NAMES="$(cd "$1" 2>/dev/null && "$SP" roster 2>/dev/null | cut -d'|' -f1)"
+}
+in_roster() {
+  [ "$ROSTER_REPO" = "$1" ] || load_roster "$1"
+  case $'\n'"$ROSTER_NAMES"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac
+  return 1
+}
+
+# seat_pending, remembered. The answer is a function of the pad's bytes and the seat's seen cursor
+# (see `wake --peek-ordinal`), so it is reused while neither has changed, for at most 6 h. An
+# "unknown:" answer is never remembered.
+seat_pending_cached() {
+  local repo="$1" name="$2" st="$1/.stitchpad/.state" key old_key="" old_at=0 old_val="" val seen=""
+  in_roster "$repo" "$name" || { echo "unknown:not-in-roster"; return; }
+  [ -f "$st/seen.$name" ] && read -r seen < "$st/seen.$name"
+  key="$(stat -f '%m.%z.%i' "$repo/.stitchpad/stitchpad.md" 2>/dev/null)"
+  if [ -z "$key" ]; then seat_pending "$repo" "$name"; return; fi
+  key="$key.${seen:-0}"
+  [ -f "$st/.keeper-peek.$name" ] && IFS=' ' read -r old_key old_at old_val < "$st/.keeper-peek.$name"
+  case "$old_at" in ''|*[!0-9]*) old_at=0 ;; esac
+  if [ "$old_key" = "$key" ] && [ $(( RUN_AT - old_at )) -lt 21600 ]; then echo "$old_val"; return; fi
+  val="$(seat_pending "$repo" "$name")"
+  case "$val" in unknown:*) ;; *) printf '%s %s %s\n' "$key" "$RUN_AT" "$val" > "$st/.keeper-peek.$name" 2>/dev/null ;; esac
+  echo "$val"
+}
+
 TURN_CAP="${SEAT_TURN_CAP:-200}"
 CAP_WARN_AT="${SEAT_CAP_WARN_AT:-175}"
 
@@ -239,8 +282,7 @@ cap_watch() {
   # collapsing every roster name onto one line so `grep -qxF` can never match —
   # which silently skips every seat, live ones included, and turns the whole
   # feature off while looking like a safety check. Same form seat_pending uses.
-  (cd "$repo" 2>/dev/null && "$SP" roster 2>/dev/null) \
-    | cut -d'|' -f1 | grep -qxF "$name" || return 0
+  in_roster "$repo" "$name" || return 0
   turns="$(session_turns "$sid")"
   case "$turns" in ''|*[!0-9]*) return 0 ;; esac
   [ "$turns" -ge "$CAP_WARN_AT" ] || return 0
@@ -286,7 +328,7 @@ seat_pending() {
   # roster would therefore read as permanently idle and never be woken again:
   # silent starvation, the exact failure this watchdog exists to prevent, wearing
   # the healthy answer's clothes. It is a bound seat, so its absence is a fault.
-  if ! (cd "$repo" 2>/dev/null && "$SP" roster 2>/dev/null) | cut -d'|' -f1 | grep -qxF "$name"; then
+  if ! in_roster "$repo" "$name"; then
     echo "unknown:not-in-roster"; return
   fi
 
@@ -328,6 +370,12 @@ seat_tasks() {
 
 [ "$REPORT" -eq 1 ] && printf '%-12s %-8s %-20s %-8s %s\n' SEAT STATE PENDING STRIKES DECISION
 
+RUN_AT=$(date +%s)
+CURSOR="$(dirname "$LOG")/.keeper-cursor"
+start_at=0; [ -f "$CURSOR" ] && [ "$DRY" -eq 0 ] && read -r start_at < "$CURSOR"
+case "$start_at" in ''|*[!0-9]*) start_at=0 ;; esac
+seat_n=0; looked=0
+
 while IFS= read -r repo; do
   [ -z "$repo" ] && continue
   case "$repo" in \#*) continue ;; esac
@@ -346,9 +394,9 @@ while IFS= read -r repo; do
   # binding wins); only fill the gap.
   if [ -f "$PADFILE" ] && [ ! -L "$PADFILE" ]; then
     while IFS='|' read -r _rn _ra _rw _rt; do
-      _rn="$(printf '%s' "$_rn" | tr -d '[:space:]')"
-      _ra="$(printf '%s' "$_ra" | tr -d '[:space:]')"
-      _rt="$(printf '%s' "$_rt" | tr -d '[:space:]')"
+      _rn="${_rn//[[:space:]]/}"
+      _ra="${_ra//[[:space:]]/}"
+      _rt="${_rt//[[:space:]]/}"
       [ "$_ra" = "ocean" ] || continue
       [ -n "$_rn" ] && [ -n "$_rt" ] && [ "$_rt" != "-" ] || continue
       case "$_rn" in ''|*[!a-zA-Z0-9_-]*) continue ;; esac
@@ -395,10 +443,10 @@ while IFS= read -r repo; do
   # inverse.
   if [ -f "$PADFILE" ] && [ ! -L "$PADFILE" ]; then
     while IFS='|' read -r _un _ua _uw _ut; do
-      _un="$(printf '%s' "$_un" | tr -d '[:space:]')"
-      _ua="$(printf '%s' "$_ua" | tr -d '[:space:]')"
-      _uw="$(printf '%s' "$_uw" | tr -d '[:space:]')"
-      _ut="$(printf '%s' "$_ut" | tr -d '[:space:]')"
+      _un="${_un//[[:space:]]/}"
+      _ua="${_ua//[[:space:]]/}"
+      _uw="${_uw//[[:space:]]/}"
+      _ut="${_ut//[[:space:]]/}"
       [ "$_ua" = "ocean" ] && [ "$_uw" = "push" ] || continue
       [ -n "$_un" ] || continue
       # A session id is a UUID. Anything else — a placeholder, a dash, an empty
@@ -423,8 +471,24 @@ while IFS= read -r repo; do
     # A watchdog that cries about something nobody should fix trains its reader
     # to skip its output, which costs far more than the noise itself.
     case "$name" in *.exhausted-*) continue ;; esac
+    seat_n=$(( seat_n + 1 ))
+    [ "$seat_n" -le "$start_at" ] && continue
+    if [ "$DRY" -eq 0 ] && [ "$looked" -gt 0 ] && [ "$SECONDS" -ge "$BUDGET_S" ]; then
+      echo $(( seat_n - 1 )) > "$CURSOR"
+      exit 0
+    fi
+    looked=1
     sid="$(cat "$f" 2>/dev/null)"
     [ -z "$sid" ] && continue
+    # A session the daemon does not have cannot be woken: no lookups for it, one cheap re-check an hour.
+    # The marker names the session id, so a rebound seat is checked at once.
+    GONEF="$ST/.keeper-gone.$name"; gone_sid=""; gone_at=0
+    [ -f "$GONEF" ] && IFS=' ' read -r gone_sid gone_at < "$GONEF"
+    case "$gone_at" in ''|*[!0-9]*) gone_at=0 ;; esac
+    if [ "$gone_sid" = "$sid" ] && [ $(( RUN_AT - gone_at )) -lt "$GONE_S" ]; then
+      [ "$REPORT" -eq 1 ] && printf '%-12s %-8s %-20s %-8s %s\n' "$name" gone - - "session no longer exists"
+      continue
+    fi
     # A seat opted onto ANOTHER daemon (.state/seat-daemon-url.<name>, see
     # lib.sh "Remote Ocean seats") is not this keeper's to wake: every probe
     # and wake below targets $DAEMON, where that session does not exist, and
@@ -457,9 +521,17 @@ while IFS= read -r repo; do
     STRIKE="$ST/keeper-strike.$name"
     OBS="$ST/keeper-obs.$name"
     LASTF="$ST/keeper-last.$name"
+    TSTRIKE="$ST/keeper-tstrike.$name"
 
     state="$(probe_session "$sid")"
-    pending="$(seat_pending "$repo" "$name")"
+    if [ "$state" = "gone" ]; then
+      echo "$sid $RUN_AT" > "$GONEF" 2>/dev/null
+      [ "$REPORT" -eq 1 ] && printf '%-12s %-8s %-20s %-8s %s\n' "$name" gone - - "session no longer exists"
+      continue
+    fi
+    [ -f "$GONEF" ] && rm -f "$GONEF"
+    [ "$ROSTER_REPO" = "$repo" ] || load_roster "$repo"   # here, not in the $( ) below, or it is lost
+    pending="$(seat_pending_cached "$repo" "$name")"
 
     # Ask for a handoff before the runtime cuts this seat off. Runs regardless
     # of busy/idle and regardless of whether anything is pending — a seat about
@@ -474,7 +546,7 @@ while IFS= read -r repo; do
     case "$state" in
       busy)
         # Working. Never needs the keeper, and progress clears its record.
-        rm -f "$OBS" "$STRIKE" 2>/dev/null
+        rm -f "$OBS" "$STRIKE" "$TSTRIKE" 2>/dev/null
         strikes=0
         decision="busy — no action"
         ;;
@@ -540,14 +612,25 @@ while IFS= read -r repo; do
 
           if [ -z "$reason" ] && [ "$since" -ge "$QUEUE_MIN_S" ]; then
             open=$(seat_tasks "$name" "$TASKFILE" "$PADFILE")
-            if [ "${open:-0}" -gt 0 ]; then
+            # Each task wake in a row that left the same open count doubles the wait (never a full stop:
+            # when tokens or a model come back, the next wake lands and the busy branch resets this).
+            tn=0; topen=""
+            [ -f "$TSTRIKE" ] && IFS=' ' read -r tn topen < "$TSTRIKE"
+            case "$tn" in ''|*[!0-9]*) tn=0 ;; esac
+            [ "$topen" = "${open:-0}" ] || tn=0
+            twait="$QUEUE_MIN_S"; ti=0
+            while [ "$ti" -lt "$tn" ] && [ "$twait" -lt "$TASK_MAX_S" ]; do twait=$(( twait * 2 )); ti=$(( ti + 1 )); done
+            [ "$tn" -gt 0 ] && [ "$twait" -gt "$TASK_MAX_S" ] && twait="$TASK_MAX_S"
+            if [ "${open:-0}" -gt 0 ] && [ "$since" -lt "$twait" ]; then
+              decision="backing off — $tn task wake(s) changed nothing, next in $(( twait - since ))s"
+            elif [ "${open:-0}" -gt 0 ]; then
               reason="idle with $open open pad task(s)"
               prompt="stitchpad keeper: you are idle but have $open open task(s) assigned on the pad. cd $repo && ~/.stitchpad/bin/pasture read --new to refresh context, then continue your task queue per the loop prompt. Post .status when resumed."
             fi
           fi
 
           if [ -z "$reason" ]; then
-            decision="idle, nothing due"
+            [ -n "$decision" ] || decision="idle, nothing due"
           elif [ "$DRY" -eq 1 ]; then
             decision="WOULD WAKE — $reason"
           else
@@ -596,6 +679,7 @@ except Exception: print("")' 2>/dev/null)"
               # Remember WHICH mention we woke it about, so the next pass can tell
               # whether the wake accomplished anything.
               echo "$pending" > "$OBS" 2>/dev/null
+              case "$reason" in "idle with "*) echo "$(( tn + 1 )) $open" > "$TSTRIKE" 2>/dev/null ;; esac
               log "woke $name ($repo): $reason"
               decision="woke — $reason"
             else
@@ -611,5 +695,6 @@ except Exception: print("")' 2>/dev/null)"
       "$name" "${state%%:*}" "${pending:-none}" "$strikes" "$decision"
   done
 done < "$CONF"
+[ "$DRY" -eq 0 ] && echo 0 > "$CURSOR"
 
 exit 0
